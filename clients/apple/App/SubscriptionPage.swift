@@ -55,13 +55,15 @@ import SwiftUI
       } else {
         VStack(alignment: .leading) {
           HStack {
-            Button(tr("返回")) {
+            Button {
               if fromSettings && showingRecords {
                 showingRecords = false
                 if !pageStarts.isEmpty { run(page: []) {} }
               } else { back() }
-            }
-            Text(tr(showsEvents ? "订阅更新" : "订阅")).font(.headline)
+            } label: { Image(systemName: "chevron.backward") }
+            .buttonStyle(ParkCircleGlassButtonStyle())
+            .accessibilityLabel(tr("返回"))
+            Text(tr(showsEvents ? "订阅更新" : "订阅")).font(.headline).accessibilityAddTraits(.isHeader)
             Spacer()
             if showsEvents, let data, !data.events.isEmpty {
               Menu(tr("管理")) {
@@ -89,10 +91,21 @@ import SwiftUI
               if fromSettings && !showingRecords {
                 Button(tr("订阅更新")) { showingRecords = true }
               }
+              if showsTargets && data.targets.isEmpty {
+                VStack(spacing: 0) {
+                  ParkEmptyStateView(icon: "bell", title: tr("还没有订阅"))
+                  Button { editor = SubscriptionDraft(original: nil) } label: {
+                    Label(tr("添加订阅"), systemImage: "plus")
+                  }.buttonStyle(ParkPrimaryPillButtonStyle())
+                  Button(tr("已加入或已关注")) { joined = true }
+                    .buttonStyle(.borderless).frame(minHeight: 44)
+                }
+                .listRowBackground(Color.clear)
+              }
               if showsTargets {
                 Picker(tr("自动检查订阅"), selection: Binding(get: { hours }, set: setHours)) {
                   ForEach(Array(Set([0, 1, 3, 6, 12, 24, hours])).sorted(), id: \.self) { item in
-                    Text(item == 0 ? tr("关闭") : tr("每 {hours} 小时").replacingOccurrences(of: "{hours}", with: String(item))).tag(item)
+                    Text(item == 0 ? tr("关") : tr("每 {hours} 小时").replacingOccurrences(of: "{hours}", with: String(item))).tag(item)
                   }
                 }.pickerStyle(.menu).accessibilityIdentifier("subscription-interval").disabled(operation != nil)
                 #if os(iOS)
@@ -122,7 +135,7 @@ import SwiftUI
                 #endif
                 if operation != nil {
                   Button(tr("取消")) { operation?.cancel() }
-                } else {
+                } else if !data.targets.isEmpty {
                   Button(tr("检查订阅更新")) {
                     run {
                       guard let library = InstalledSources.library else { throw SiteReadError.malformed }
@@ -137,7 +150,10 @@ import SwiftUI
                 }
               }
               if showsEvents {
-                if data.events.isEmpty { Text(tr("暂无订阅更新")) }
+                if data.events.isEmpty && (!showsTargets || !data.targets.isEmpty) {
+                  ParkEmptyStateView(icon: "tray", title: tr("暂无订阅更新"))
+                    .listRowBackground(Color.clear)
+                }
                 ForEach(Array(data.events.prefix(100))) { event in
                   HStack {
                   Button {
@@ -152,17 +168,16 @@ import SwiftUI
                   }.buttonStyle(.borderless).disabled(operation != nil)
                   Spacer()
                   Button(role: .destructive) { deletingEvent = event } label: {
-                    Image(systemName: "trash")
+                    Image(systemName: "trash").frame(width: 44, height: 44).contentShape(Rectangle())
                   }.accessibilityLabel(tr("删除订阅更新") + " " + event.title)
                    .buttonStyle(.borderless).disabled(operation != nil)
                   }
                 }
               }
-              if showsTargets {
+              if showsTargets && !data.targets.isEmpty {
                 Section(header: Text(tr("订阅状态"))) {
                   Button(tr("已加入或已关注")){joined=true}
                   Button(tr("添加订阅")) { editor = SubscriptionDraft(original: nil) }
-                  if data.targets.isEmpty { Text(tr("还没有订阅")) }
                   ForEach(data.targets) { target in
                     HStack {
                       VStack(alignment: .leading) {
@@ -409,9 +424,9 @@ import SwiftUI
   @State private var opening:String?
   @State private var failedOpen:String?
   private let modes=[("all","全部"),("image","图片"),("video","视频"),("text","纯文本"),("media","仅有媒体")]
-  private var visible:[SubscriptionPostSummary]{rows.filter{$0.matches(filter) && (!hidePreview || !$0.onlyPreview)}}
+  private var visible:[SubscriptionPostSummary]{rows.filter{$0.matches(filter) && (!site.previewContent || !hidePreview || !$0.onlyPreview)}}
   private struct Clip{let owner,title,id:String}
-  private var clips:[Clip]{rows.filter{!hidePreview || !$0.onlyPreview}.flatMap{r in r.videoIDs.map{Clip(owner:r.id,title:r.title,id:$0)}}}
+  private var clips:[Clip]{rows.filter{!site.previewContent || !hidePreview || !$0.onlyPreview}.flatMap{r in r.videoIDs.map{Clip(owner:r.id,title:r.title,id:$0)}}}
   var body:some View{
     Group{
       if let post{
@@ -446,7 +461,9 @@ import SwiftUI
           }.buttonStyle(.borderless)
           Picker(tr("筛选"),selection:$filter){ForEach(modes.indices,id:\.self){i in Text(tr(modes[i].1)).tag(modes[i].0)}}
           Button(tr(reveal ? "隐藏被过滤内容":"显示被过滤内容")){if reveal{toggle(false)}else{confirm=true}}
-          Button(tr(hidePreview ? "显示预览内容":"隐藏预览内容")){hidePreview.toggle()}
+          if site.previewContent {
+            Button(tr(hidePreview ? "显示预览内容":"隐藏预览内容")){hidePreview.toggle()}
+          }
           ForEach(visible) { item in
             ParkResultLink(title: item.title, icon: !item.videoIDs.isEmpty ? "play.rectangle" : item.hasMedia ? "photo" : "doc.text") {
               error=nil;failedOpen=nil;opening=item.id

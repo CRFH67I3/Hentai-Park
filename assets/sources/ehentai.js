@@ -90,7 +90,7 @@ Park.register({
   },
   key: 'ehentai',
   name: 'E-Hentai',
-  version: '0.0.27', minAppVersion: '0.13.6',
+  version: '0.0.29', minAppVersion: '0.13.6',
   type: 'comic',
   category: 'doujin',
   color: '#9C2A2A',
@@ -294,12 +294,12 @@ Park.register({
   rankings: [{ key: 'toplist', label: '排行榜', category: 'doujin', metric: '站内热度', feed: 'toplist' }],
   defaultFeed: 'toplist',
   feeds: [
-    {key: 'category', label: '全部', options: browseFilters, commonFilters: {pages: {range: true}}},
-    { key: 'latest', label: '最新', options: browseFilters, commonFilters: {pages: {range: true}} },
-    { key: 'popular', label: '当前热门', options: columnFilters, commonFilters: {pages: {range: true}} },
+    {key: 'category', label: '全部', directory: {option: 'categories', mode: 'shortcut'}, options: browseFilters, commonFilters: {pages: {range: true}}},
+    { key: 'latest', label: '最新', directory: {option: 'categories', mode: 'shortcut'}, options: browseFilters, commonFilters: {pages: {range: true}} },
+    { key: 'popular', label: '当前热门', directory: {option: 'categories', mode: 'shortcut'}, options: columnFilters, commonFilters: {pages: {range: true}} },
     {
       key: 'toplist',
-      label: '排行榜',
+      label: '排行榜', directory: {option: 'categories', mode: 'shortcut'},
       options: [...columnFilters, rankingPeriod],
       commonFilters: {pages: {range: true}},
     },
@@ -386,7 +386,8 @@ Park.register({
 
   checkResponse(res) {
     const body = String(res.body || '');
-    if (body.includes('Your IP address has been temporarily banned')) {
+    if (body.includes('Your IP address has been temporarily banned') ||
+        (body.length < 4096 && /temporarily banned/i.test(body) && /IP address/i.test(body) && /automated|excessive/i.test(body))) {
       throw Park.error('BLOCKED', 'IP 被 E-Hentai 临时封禁，请稍后再试或更换网络');
     }
     if (res.status === 404 || /Key missing, or incorrect key provided|This gallery has been removed/.test(body)) {

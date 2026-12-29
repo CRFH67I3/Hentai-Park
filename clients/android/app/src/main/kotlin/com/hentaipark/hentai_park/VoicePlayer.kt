@@ -50,6 +50,7 @@ import androidx.media3.ui.PlayerView
 import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collectLatest
 import org.json.JSONObject
 import uniffi.park_ffi.*
 import kotlin.math.abs
@@ -77,25 +78,6 @@ internal fun voiceTracks(siblings: List<VoiceSibling>): List<VoiceTrack> {
 private fun formatVoiceSpeed(speed: Float): String =
     if (speed % 1f == 0f) "${speed.toInt()}x" else "${speed}x"
 
-/** 返回当前时间点激活的全部字幕索引，兼容双语重叠 LRC/SRT 字幕。 */
-internal fun voiceCuesAt(cues: List<VoiceCue>, position: Long): Set<Int> {
-    if (cues.isEmpty()) return emptySet()
-    var low = 0
-    var high = cues.size
-    while (low < high) {
-        val mid = (low + high) ushr 1
-        if (cues[mid].startMs <= position) low = mid + 1 else high = mid
-    }
-    val active = LinkedHashSet<Int>()
-    for (i in 0 until low) {
-        if ((cues[i].endMs ?: Long.MAX_VALUE) > position) active.add(i)
-    }
-    return active
-}
-
-internal fun voiceCueAt(cues: List<VoiceCue>, position: Long): Int =
-    voiceCuesAt(cues, position).lastOrNull() ?: -1
-
 @Composable
 private fun VoiceTimeline(
     position: LongState,
@@ -120,9 +102,11 @@ private fun VoiceTimeline(
         onValueChange = { if (safeTotal > 0L) drag = it },
         enabled = ready && safeTotal > 0L,
         onValueChangeFinished = {
-            val dest = ((drag ?: 0f) * safeTotal).roundToLong().coerceIn(0L, safeTotal)
+            val fraction = drag
             drag = null
-            if (safeTotal > 0L) seek(dest)
+            if (fraction != null && ready && safeTotal > 0L) {
+                seek((fraction * safeTotal).roundToLong().coerceIn(0L, safeTotal))
+            }
         },
         modifier = Modifier.fillMaxWidth(),
     )
@@ -200,7 +184,7 @@ internal fun VoicePlayer(
     detail: JSONObject? = null,
 ) {
     if (tracks.isEmpty()) return
-    val activity = LocalContext.current as? MainActivity
+    val activity = androidx.activity.compose.LocalActivity.current as? MainActivity
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val appLocked = LocalAppLocked.current
@@ -352,9 +336,9 @@ internal fun VoicePlayer(
     }
 
     // Keep WakeLock held while user wants playback (including during buffering/track transitions)
-    LaunchedEffect(lease, backgroundReady, ready, wanted, appLocked) {
+    LaunchedEffect(lease, backgroundReady, ready, wanted, appLocked, failed) {
         if (backgroundReady) {
-            VoicePlaybackService.setPlaying(lease, wanted && !appLocked, ready || wanted)
+            VoicePlaybackService.setPlaying(lease, wanted && !appLocked && !failed, !failed && (ready || wanted))
         }
     }
 
@@ -368,7 +352,7 @@ internal fun VoicePlayer(
     }
 
     // Track loader with multi-line fallback & near-EOF reset
-    LaunchedEffect(track.id, retry) {
+    LaunchedEffect(track.id, retry, prefs.incognito) {
         val writer = PositionWriter(context, ChapterKey(source, work, track.id), track.name, prefs.incognito, offline)
         val request = Request()
         val cancel = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -381,6 +365,35 @@ internal fun VoicePlayer(
         var route: PlaybackSession? = null
         var engine: ExoPlayer? = null
         var started = false
+        var lastSample: Pair<Long, Long?>? = null
+        var writing = false
+        var warned = false
+        fun reportSave(ok: Boolean) {
+            if (!ok && !warned) showParkToast(context, prefs.tr("保存失败，请重试"))
+            warned = !ok
+        }
+        fun sample(p: ExoPlayer) {
+            if (!started || p !== engine) return
+            position = p.currentPosition.coerceAtLeast(0L)
+            if (p.duration > 0L) durations[track.id] = p.duration
+            val next = position / 1000L to durations[track.id]?.div(1000L)
+            if (!writing && next != lastSample && !prefs.incognito) {
+                writing = true
+                launch {
+                    try {
+                        var ok = writer.save(next.first, next.second).await()
+                        if (!ok) {
+                            delay(750)
+                            if (!prefs.incognito) ok = writer.save(next.first, next.second).await()
+                        }
+                        if (ok) lastSample = next
+                        reportSave(ok)
+                    } finally {
+                        writing = false
+                    }
+                }
+            }
+        }
 
         suspend fun openEngine(local: BundleFile?, address: String?, offset: Long, resumeFromSaved: Boolean): Boolean {
             val p = createParkPlayer(context)
@@ -401,6 +414,11 @@ internal fun VoicePlayer(
             p.addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     playing = isPlaying
+                }
+                override fun onPositionDiscontinuity(
+                    oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int,
+                ) {
+                    if (reason == Player.DISCONTINUITY_REASON_SEEK) sample(p)
                 }
                 override fun onPlayerError(error: PlaybackException) {
                     lineFailed = true
@@ -519,17 +537,19 @@ internal fun VoicePlayer(
                 }
             }
             if (opened) {
-                while (true) {
-                    val p = engine
-                    if (started && p != null) {
-                        position = p.currentPosition.coerceAtLeast(0L)
-                        if (p.duration > 0L) durations[track.id] = p.duration
-                        writer.save(position / 1000L, durations[track.id]?.div(1000L))
-                    }
-                    delay(250)
+                val p = checkNotNull(engine)
+                val ticker = launch {
+                    snapshotFlow { playing && ready && !failed && !currentAppLocked && (foreground || backgroundReady) }
+                        .collectLatest { running ->
+                            sample(p)
+                            if (running) while (isActive) {
+                                delay(250)
+                                sample(p)
+                            }
+                        }
                 }
-            } else {
-                awaitCancellation()
+                try { snapshotFlow { failed }.first { it } }
+                finally { ticker.cancel() }
             }
         } catch (e: CancellationException) {
             throw e
@@ -539,12 +559,16 @@ internal fun VoicePlayer(
             failed = true
         } finally {
             request.cancel()
+            val finalWrite = engine?.let { p ->
+                if (started && !prefs.incognito) writer.save(p.currentPosition.coerceAtLeast(0L) / 1000L, durations[track.id]?.div(1000L))
+                else null
+            }
             engine?.let { p ->
-                if (started) writer.save(p.currentPosition.coerceAtLeast(0L) / 1000L, durations[track.id]?.div(1000L))
                 p.release()
                 if (player === p) player = null
             }
             writer.close()
+            if (finalWrite != null) withContext(NonCancellable) { reportSave(finalWrite.await()) }
             withContext(NonCancellable + Dispatchers.IO) {
                 cancel.cancelAndJoin()
                 route?.revoke()
@@ -555,8 +579,9 @@ internal fun VoicePlayer(
     }
 
     // Subtitle loading & cache
-    var cues by remember(track.id) { mutableStateOf<List<VoiceCue>?>(null) }
-    val captions = remember(source, work) { mutableStateMapOf<String, List<VoiceCue>>() }
+    var cueIndex by remember(track.id) { mutableStateOf<VoiceCueIndex?>(null) }
+    val cues = cueIndex?.cues
+    val captions = remember(source, work) { mutableStateMapOf<String, VoiceCueIndex>() }
     var captionIndex by rememberSaveable(track.id) { mutableIntStateOf(0) }
     var captionError by remember(track.id) { mutableStateOf<String?>(null) }
     var captionRetry by remember { mutableIntStateOf(0) }
@@ -565,23 +590,24 @@ internal fun VoicePlayer(
     LaunchedEffect(track.id, activeSubId, captionRetry) {
         captionError = null
         if (activeSubId == null) {
-            cues = emptyList()
+            cueIndex = VoiceCueIndex(emptyList())
             return@LaunchedEffect
         }
         val cached = captions[activeSubId]
         if (cached != null) {
-            cues = cached
+            cueIndex = cached
             return@LaunchedEffect
         }
-        cues = null
+        cueIndex = null
         try {
             val loaded = if (offline != null) {
                 withContext(Dispatchers.IO) { store.offlineSubtitles(offline, activeSubId) }
             } else {
                 sourceCall(context) { s, r -> s.voiceSubtitles(source, work, activeSubId, r) }
             }
-            captions[activeSubId] = loaded
-            cues = loaded
+            val indexed = withContext(Dispatchers.Default) { VoiceCueIndex(loaded) }
+            captions[activeSubId] = indexed
+            cueIndex = indexed
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -650,8 +676,8 @@ internal fun VoicePlayer(
         }
     }
 
-    val activeCues by remember(track.id, cues) {
-        derivedStateOf { voiceCuesAt(cues.orEmpty(), position) }
+    val activeCues by remember(cueIndex) {
+        derivedStateOf { cueIndex?.active(position).orEmpty() }
     }
 
     // Episode selector AdaptiveSheet (does NOT pause playback!)
@@ -877,7 +903,7 @@ internal fun VoicePlayer(
             return@TranslationPage
         }
 
-        Column(Modifier.fillMaxSize().systemBarsPadding()) {
+        VoiceContent(isVideoTrack) {
             // Unified Top Bar
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = ParkGap.xs),
@@ -999,140 +1025,136 @@ internal fun VoicePlayer(
                     }
                 }
             } else {
-                // Exact v0.15.6 VoiceAudioView header & compact transport row
                 val combined = joined && tracks.all { durations[it.id] != null }
                 val prefix = if (combined) (0 until index).sumOf { durations.getValue(tracks[it].id) } else 0L
                 val total = if (combined) tracks.sumOf { durations.getValue(it.id) } else durations[track.id]
 
-                Column(
-                    Modifier
+                Surface(
+                    modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = ParkGap.page),
+                    shape = MaterialTheme.shapes.extraLarge,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    tonalElevation = 1.dp,
                 ) {
-                    RemoteText(
-                        original = title,
-                        active = translating,
-                        prefs = prefs,
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 2,
-                        cardTitle = true,
-                        silentFailure = true,
-                    )
-                    if (tracks.size > 1) {
-                        Spacer(Modifier.height(2.dp))
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = ParkGap.m, vertical = ParkGap.s),
+                    ) {
                         RemoteText(
                             original = track.name,
                             active = translating,
                             prefs = prefs,
-                            style = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onSurfaceVariant),
-                            maxLines = 1,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 2,
                             cardTitle = true,
                             silentFailure = true,
                         )
-                    }
-                    Spacer(Modifier.height(ParkGap.xs))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconButton(enabled = index > 0, onClick = { select(index - 1, 0L) }) {
-                            Icon(painterResource(R.drawable.previous_chapter), prefs.tr("上一集"))
+                        Spacer(Modifier.height(ParkGap.xs))
+                        key(track.id) {
+                            VoiceTimeline(
+                                position = clock,
+                                prefix = prefix,
+                                total = total,
+                                ready = ready,
+                                joined = combined,
+                                prefs = prefs,
+                            ) { target ->
+                                var dest = target
+                                if (combined) {
+                                    var i = 0
+                                    while (i < tracks.lastIndex && dest >= durations.getValue(tracks[i].id)) {
+                                        dest -= durations.getValue(tracks[i].id)
+                                        i++
+                                    }
+                                    select(i, dest)
+                                } else {
+                                    select(index, dest)
+                                }
+                            }
                         }
-                        FilledIconButton(
-                            enabled = ready,
-                            onClick = {
-                                if (!wanted && player?.playbackState == Player.STATE_ENDED) player?.seekTo(0L)
-                                wanted = !wanted
-                            },
+
+                        Row(
+                            modifier = Modifier.widthIn(max = 400.dp).fillMaxWidth().align(Alignment.CenterHorizontally),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(
-                                painterResource(if (wanted) R.drawable.pause_action else R.drawable.play_action),
-                                prefs.tr(if (wanted) "暂停" else "播放"),
-                            )
-                        }
-                        IconButton(enabled = index < tracks.lastIndex, onClick = { select(index + 1, 0L) }) {
-                            Icon(painterResource(R.drawable.next_chapter), prefs.tr("下一集"))
-                        }
-                        Spacer(Modifier.weight(1f))
-                        if (tracks.size > 1) {
-                            IconButton(onClick = { showEpisodes = true }) {
-                                Icon(painterResource(R.drawable.playlist_play), prefs.tr("选集"))
+                            if (tracks.size > 1) {
+                                IconButton(onClick = { showEpisodes = true }) {
+                                    Icon(painterResource(R.drawable.playlist_play), prefs.tr("选集"))
+                                }
+                            } else Spacer(Modifier.width(48.dp))
+                            IconButton(enabled = index > 0, onClick = { select(index - 1, 0L) }) {
+                                Icon(painterResource(R.drawable.previous_chapter), prefs.tr("上一集"))
                             }
-                        }
-                        var audioMenu by remember { mutableStateOf(false) }
-                        Box {
-                            IconButton(onClick = { audioMenu = true }) {
-                                Icon(painterResource(R.drawable.more_action), prefs.tr("播放设置"))
-                            }
-                            DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false }) {
-                                DropdownMenuItem(
-                                    text = { Text("${prefs.tr("播放速度")} · ${formatVoiceSpeed(speed)}") },
-                                    onClick = { audioMenu = false; showSpeedSheet = true },
+                            FilledIconButton(
+                                enabled = ready,
+                                onClick = {
+                                    if (!wanted && player?.playbackState == Player.STATE_ENDED) player?.seekTo(0L)
+                                    wanted = !wanted
+                                },
+                            ) {
+                                Icon(
+                                    painterResource(if (wanted) R.drawable.pause_action else R.drawable.play_action),
+                                    prefs.tr(if (wanted) "暂停" else "播放"),
                                 )
-                                if (tracks.size > 1) {
+                            }
+                            IconButton(enabled = index < tracks.lastIndex, onClick = { select(index + 1, 0L) }) {
+                                Icon(painterResource(R.drawable.next_chapter), prefs.tr("下一集"))
+                            }
+                            var audioMenu by remember { mutableStateOf(false) }
+                            Box {
+                                IconButton(onClick = { audioMenu = true }) {
+                                    Icon(painterResource(R.drawable.more_action), prefs.tr("播放设置"))
+                                }
+                                DropdownMenu(expanded = audioMenu, onDismissRequest = { audioMenu = false }) {
                                     DropdownMenuItem(
-                                        text = { Text(prefs.tr("拼接播放")) },
-                                        trailingIcon = if (joined) {
+                                        text = { Text("${prefs.tr("播放速度")} · ${formatVoiceSpeed(speed)}") },
+                                        onClick = { audioMenu = false; showSpeedSheet = true },
+                                    )
+                                    if (tracks.size > 1) {
+                                        DropdownMenuItem(
+                                            text = { Text(prefs.tr("拼接播放")) },
+                                            trailingIcon = if (joined) {
+                                                { Icon(painterResource(R.drawable.check_action), null, Modifier.size(18.dp)) }
+                                            } else null,
+                                            onClick = { audioMenu = false; joined = !joined },
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text(prefs.tr("后台播放")) },
+                                        trailingIcon = if (prefs.voiceBackground) {
                                             { Icon(painterResource(R.drawable.check_action), null, Modifier.size(18.dp)) }
                                         } else null,
-                                        onClick = { audioMenu = false; joined = !joined },
+                                        onClick = {
+                                            audioMenu = false
+                                            scope.launch {
+                                                try {
+                                                    prefs.setVoiceBackgroundPlayback(!prefs.voiceBackground)
+                                                } catch (e: CancellationException) {
+                                                    throw e
+                                                } catch (_: Exception) {
+                                                    showParkToast(context, prefs.tr("后台播放不可用"))
+                                                }
+                                            }
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(prefs.tr("作品详情")) },
+                                        onClick = { audioMenu = false; showDetails = true },
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text(prefs.tr("后台播放")) },
-                                    trailingIcon = if (prefs.voiceBackground) {
-                                        { Icon(painterResource(R.drawable.check_action), null, Modifier.size(18.dp)) }
-                                    } else null,
-                                    onClick = {
-                                        audioMenu = false
-                                        scope.launch {
-                                            try {
-                                                prefs.setVoiceBackgroundPlayback(!prefs.voiceBackground)
-                                            } catch (e: CancellationException) {
-                                                throw e
-                                            } catch (_: Exception) {
-                                                showParkToast(context, prefs.tr("后台播放不可用"))
-                                            }
-                                        }
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(prefs.tr("作品详情")) },
-                                    onClick = { audioMenu = false; showDetails = true },
-                                )
                             }
                         }
-                    }
 
-                    key(track.id) {
-                        VoiceTimeline(
-                            position = clock,
-                            prefix = prefix,
-                            total = total,
-                            ready = ready,
-                            joined = combined,
-                            prefs = prefs,
-                        ) { target ->
-                            var dest = target
-                            if (combined) {
-                                var i = 0
-                                while (i < tracks.lastIndex && dest >= durations.getValue(tracks[i].id)) {
-                                    dest -= durations.getValue(tracks[i].id)
-                                    i++
-                                }
-                                select(i, dest)
-                            } else {
-                                select(index, dest)
-                            }
+                        if (failed) {
+                            Spacer(Modifier.height(ParkGap.s))
+                            SourceRetry(source, prefs, problem, "媒体播放失败", original) { retry++ }
+                        } else if (!ready || buffering) {
+                            Spacer(Modifier.height(ParkGap.xs))
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
                         }
-                    }
-
-                    if (failed) {
-                        Spacer(Modifier.height(ParkGap.s))
-                        SourceRetry(source, prefs, problem, "媒体播放失败", original) { retry++ }
-                    } else if (!ready || buffering) {
-                        Spacer(Modifier.height(ParkGap.xs))
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
                     }
                 }
             }
@@ -1162,6 +1184,14 @@ internal fun VoicePlayer(
                 modifier = Modifier.fillMaxWidth().weight(1f),
             )
         }
+    }
+}
+
+@Composable
+private fun VoiceContent(video: Boolean, content: @Composable ColumnScope.() -> Unit) {
+    Box(Modifier.fillMaxSize().systemBarsPadding(), contentAlignment = Alignment.TopCenter) {
+        val pane = if (video) Modifier else Modifier.widthIn(max = 760.dp)
+        Column(pane.fillMaxSize(), content = content)
     }
 }
 
@@ -1208,19 +1238,7 @@ private fun VoiceVideoStage(
         val actual = streamVolume()
         if (actual > 0) { unmutedVolume = actual; changeVolume(0f) } else changeVolume(unmutedVolume)
     }
-    val scheme = MaterialTheme.colorScheme
-    val menuColors = remember(scheme) {
-        VideoMenuColors(
-            surface = scheme.surfaceContainerHigh.toArgb(),
-            textPrimary = scheme.onSurface.toArgb(),
-            textSecondary = scheme.onSurfaceVariant.toArgb(),
-            textHint = scheme.onSurfaceVariant.copy(alpha = 0.6f).toArgb(),
-            divider = scheme.outlineVariant.toArgb(),
-            accent = scheme.primary.toArgb(),
-            selection = scheme.secondaryContainer.toArgb(),
-            onSelection = scheme.onSecondaryContainer.toArgb(),
-        )
-    }
+    val menuColors = rememberVideoMenuColors()
     val fsCb by rememberUpdatedState(onToggleFullscreen)
     val rotCb by rememberUpdatedState(onRotate)
     val spdCb by rememberUpdatedState(onSpeed)
@@ -1278,7 +1296,7 @@ private fun VoiceSubtitlesPanel(
     activeIndex: Int,
     activeSubId: String?,
     cues: List<VoiceCue>?,
-    cachedCaptions: Map<String, List<VoiceCue>>,
+    cachedCaptions: Map<String, VoiceCueIndex>,
     activeCues: Set<Int>,
     joined: Boolean,
     translating: Boolean,
@@ -1289,16 +1307,7 @@ private fun VoiceSubtitlesPanel(
     modifier: Modifier = Modifier,
 ) {
     val activeTrack = tracks[activeIndex]
-    if (activeSubId == null && !joined) {
-        Box(modifier, contentAlignment = Alignment.Center) {
-            Text(
-                prefs.tr("暂无字幕"),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        return
-    }
+    val queueOnly = !joined && (activeSubId == null || (captionError == null && cues?.isEmpty() == true))
 
     var subMenu by remember { mutableStateOf(false) }
     Column(modifier) {
@@ -1309,7 +1318,7 @@ private fun VoiceSubtitlesPanel(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                prefs.tr("字幕"),
+                prefs.tr(if (queueOnly) "选集" else "字幕"),
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.weight(1f),
             )
@@ -1334,12 +1343,13 @@ private fun VoiceSubtitlesPanel(
             }
         }
 
-        if (joined) {
-            val rows = remember(tracks, activeIndex, activeSubId, cues, cachedCaptions.size) {
+        if (joined || queueOnly) {
+            val rows = remember(tracks, activeIndex, activeSubId, cues, cachedCaptions.size, queueOnly) {
                 buildList<JoinedSubtitleRow> {
                     tracks.forEachIndexed { i, t ->
                         add(JoinedSubtitleRow.Header(i, t))
-                        val list = if (i == activeIndex) cues.orEmpty() else cachedCaptions[t.captions.firstOrNull()].orEmpty()
+                        if (queueOnly) return@forEachIndexed
+                        val list = if (i == activeIndex) cues.orEmpty() else cachedCaptions[t.captions.firstOrNull()]?.cues.orEmpty()
                         list.forEachIndexed { ci, cue ->
                             add(JoinedSubtitleRow.Cue(i, t.id, ci, cue))
                         }
@@ -1356,7 +1366,7 @@ private fun VoiceSubtitlesPanel(
                 }
             }
             LaunchedEffect(selectedRow) {
-                if (selectedRow in rows.indices) {
+                if (selectedRow in rows.indices && !listState.isScrollInProgress) {
                     val viewport = listState.layoutInfo.viewportSize.height
                     val offset = -(viewport * 0.3f).toInt()
                     runCatching { listState.animateScrollToItem(selectedRow, offset) }
@@ -1444,18 +1454,11 @@ private fun VoiceSubtitlesPanel(
                 cues == null -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
                 }
-                cues.isEmpty() -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                    Text(
-                        prefs.tr("暂无字幕"),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
                 else -> {
                     val listState = rememberLazyListState()
                     val firstActive = activeCues.firstOrNull()
                     LaunchedEffect(activeSubId, firstActive) {
-                        if (firstActive != null && firstActive in cues.indices) {
+                        if (firstActive != null && firstActive in cues.indices && !listState.isScrollInProgress) {
                             val viewport = listState.layoutInfo.viewportSize.height
                             val offset = -(viewport * 0.3f).toInt()
                             runCatching { listState.animateScrollToItem(firstActive, offset) }

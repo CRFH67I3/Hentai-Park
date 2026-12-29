@@ -15,10 +15,12 @@ import { CoverImage } from '../cover-image.js';
 import { MetadataCodeSearch } from '../ranking-search.js';
 import { GameResources, TavernSourcePanel } from '../extended-pages.js';
 import { t } from '../i18n.js';
+import { DiscoveryTitle, isRemoteSource } from '../discovery-translation.js';
 import { TranslateText } from '../language-tools.js';
 import { useBackDismissable } from '../native.js';
 import { StateView, errorMessage, useAsync, useServerVersion } from '../page-ui.js';
 import { FavoriteButton } from '../shared/favorite-button.js';
+import { MediaDownloadButton } from '../shared/media-download-button.js';
 import { TagPackReminder } from '../tag-pack-reminder.js';
 import { useOpenedSubscription } from '../subscription-navigation.js';
 import {
@@ -50,7 +52,7 @@ function WorkIdentityActions({ title, id, code, address }: {
   };
   const nativeShare = !!url && typeof navigator.share === 'function' &&
     (!navigator.canShare || navigator.canShare({ title, text: title, url }));
-  return <div className="action-row">
+  return <div className="identity-actions">
     <button type="button" className="chip" onClick={() => void copy(title)}>{t('复制标题')}</button>
     <button type="button" className="chip" onClick={() => void copy(id)}>{t('复制作品编号')}</button>
     {typeof code === 'string' && code.trim() && code !== id &&
@@ -116,10 +118,8 @@ export function WorkPage({
     undefined,
     { cacheKey: 'work:' + JSON.stringify([source, id, directory, requestedChapter]), refreshKey: readRetry },
   );
-  const historyVersion = useServerVersion();
+  const historyVersion = useServerVersion(undefined, true);
   const resume = useAsync(() => api.history({ source, workId: id, resume: true, limit: 1 }), [source, id, historyVersion]);
-  const [message, setMessage] = useState('');
-  const [busy, setBusy] = useState(false);
   const [extra, setExtra] = useState<ApiChapter[]>([]);
   const [cursor, setCursor] = useState<string | null>();
   const [moreError, setMoreError] = useState<unknown>();
@@ -141,7 +141,7 @@ export function WorkPage({
 
   const work = state.data?.[0];
   const chapters = [...(state.data?.[1]?.items ?? []), ...extra];
-  const voiceFilter = useResultFilters(JSON.stringify([source, id]), Boolean(work?.voiceRoot), false);
+  const voiceFilter = useResultFilters(JSON.stringify([source, id]), Boolean(work?.voiceRoot), false, false, true);
   const visibleChapters = voiceFilter.directory(chapters, work?.voiceLanguageStatus);
   const requested = requestedChapter ? chapters.find(row => row.chapterId === requestedChapter) : undefined;
   const confirmed = Boolean(work && work.source === source && work.workId === id && !state.refreshing && !state.error);
@@ -199,19 +199,6 @@ export function WorkPage({
     if (requestedHref) navigate(requestedHref, true);
   }, [requestedHref, navigate]);
 
-  const operate = async (action: () => Promise<unknown>) => {
-    setBusy(true);
-    setMessage(t('正在提交…'));
-    try {
-      await action();
-      setMessage(t('操作已完成'));
-    } catch (error) {
-      setMessage(errorMessage(error));
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const tags = work && <DetailTags key={workIdentityKey({source,id})} tags={work.tags ?? []}
     maxTerms={work.tagSearchMaxTerms} maxLength={work.tagSearchMaxLength} navigate={navigate} more={setActiveTag}
     authors={(Array.isArray(work.authors) && work.authors.length > 0) || work.authorSearch
@@ -243,7 +230,7 @@ export function WorkPage({
       <span role="status">{errorMessage(moreError)}</span>
       <ReadVerification source={source} error={moreError} onRetry={() => void more()} />
     </> : null}
-    <button className="chip" disabled={busy || loadingMore} onClick={more}>
+    <button className="chip" disabled={loadingMore} onClick={more}>
       {t(loadingMore ? '正在加载' : moreError ? '重试' : '加载更多章节')}
     </button>
   </div> : null;
@@ -262,7 +249,7 @@ export function WorkPage({
   if (work?.mediaKind === 'article' && !work.capabilities.metadataOnly && firstReadable) {
     return (
       <>
-        <div className="action-row">
+        <div className="action-row article-actions media-work-actions">
           <a
             className="secondary-link navigation-link"
             href={'/source/' + encodeURIComponent(source)}
@@ -270,26 +257,21 @@ export function WorkPage({
           >
             {t('站点主页')}
           </a>
-          <FavoriteButton key={workIdentityKey({ source, id })} work={work} className="chip" navigate={navigate} disabled={busy} />
+          <FavoriteButton key={workIdentityKey({ source, id })} work={work} className="chip" navigate={navigate} />
           {canDownload ? (
-            <button
-              className="chip"
-              disabled={busy}
-              onClick={() =>
-                void operate(() =>
-                  api.createDownload({ source, workId: id, chapterId: firstReadable.chapterId, variant: 'original' }),
-                )
-              }
-            >
-              {t('下载')}
-            </button>
+            <MediaDownloadButton
+              source={source}
+              workId={id}
+              chapterId={firstReadable.chapterId}
+              mediaKind="article"
+              navigate={navigate}
+            />
           ) : null}
         </div>
-        {message ? <p role="status">{message}</p> : null}
         {updateRead.error ? <button className="chip" onClick={updateRead.retry}>{t('标为已读')}</button> : null}
+        {renderArticleReader([source, id, firstReadable.chapterId].map(encodeURIComponent))}
         {tagSheet}
         {tags}
-        {renderArticleReader([source, id, firstReadable.chapterId].map(encodeURIComponent))}
         <details className="detail-secondary">
           <summary>{t('更多')}</summary>
           <CategoryEditor source={source} workId={id} title={work.title} />
@@ -299,7 +281,7 @@ export function WorkPage({
               {chapters.map((chapter) => (
                 <li key={chapter.chapterId}>
                   <a href={chapterHref(chapter)} onClick={(event) => openChapter(event, chapter)}>
-                    {chapter.title}
+                    {!chapter.nodeType && chapter.title !== chapter.chapterId ? <DiscoveryTitle source={source} text={chapter.title} /> : chapter.title}
                   </a>
                 </li>
               ))}
@@ -331,8 +313,10 @@ export function WorkPage({
         <section className="detail-layout work-overview detail-skeleton" aria-busy="true" aria-label={t('正在加载')}>
           <div className="detail-cover skeleton-block" />
           <div className="work-overview-content">
-            <div className="skeleton-line skeleton-line-title" />
-            <div className="skeleton-line skeleton-line-meta" />
+            <div className="skeleton-heading">
+              <div className="skeleton-line skeleton-line-title" />
+              <div className="skeleton-line skeleton-line-meta" />
+            </div>
             <div className="skeleton-actions">
               <span className="skeleton-button" />
               <span className="skeleton-button" />
@@ -391,7 +375,7 @@ export function WorkPage({
               </div>
 
               <div className="work-overview-content">
-                <WorkHeading title={work.title} subtitle={typeof work.subtitle === 'string' ? work.subtitle : undefined}>
+                <WorkHeading source={source} title={work.title} subtitle={typeof work.subtitle === 'string' ? work.subtitle : undefined}>
                   <p className="chapter-state" style={{ overflowWrap: 'anywhere' }}>
                     {t('来源：')}
                     <a
@@ -403,6 +387,7 @@ export function WorkPage({
                     {t(' · 编号：')}
                     {typeof work.workCode === 'string' && work.workCode ? work.workCode : work.workId}
                   </p>
+                  <WorkFacts work={work} />
                 </WorkHeading>
                 {Array.isArray(work.actors) && work.actors.length ? (
                   <p>
@@ -441,7 +426,7 @@ export function WorkPage({
                     </a>
                   ) : null}
                   {!work.capabilities.metadataOnly ? (
-                    <FavoriteButton key={workIdentityKey({ source, id })} work={work} className="secondary-link" navigate={navigate} disabled={busy} />
+                    <FavoriteButton key={workIdentityKey({ source, id })} work={work} className="secondary-link" navigate={navigate} />
                   ) : (
                     <span>{t('资料条目 · 仅供查询原站信息')}</span>
                   )}
@@ -457,7 +442,6 @@ export function WorkPage({
                         : ''}
                   </p>
                 ) : null}
-                {message ? <p role="status">{message}</p> : null}
                 {updateRead.error ? <button className="chip" onClick={updateRead.retry}>{t('标为已读')}</button> : null}
 
                 {work.capabilities.onlineGame || work.capabilities.gameResources ? (
@@ -465,7 +449,24 @@ export function WorkPage({
                 ) : null}
                 {work.capabilities.tavernAsset ? <TavernSourcePanel source={source} workId={id} /> : null}
 
-                <WorkFacts work={work} />
+
+              </div>
+            </section>
+
+            <section className="detail-body">
+              <WorkFacts work={work} expanded />
+              {work.summary?.trim() && work.summary !== work.subtitle ? (
+                <details className="detail-summary" open>
+                  <summary>{t('简介')}</summary>
+                  <p className="lead">{work.summary}</p>
+                  {isRemoteSource(source) && <TranslateText text={work.summary} />}
+                </details>
+              ) : null}
+
+              {tags}
+
+              <details className="detail-secondary work-actions">
+                <summary>{t('更多')}</summary>
                 {!work.capabilities.metadataOnly ? (
                   <CategoryEditor
                     key={workIdentityKey({ source, id })}
@@ -474,22 +475,6 @@ export function WorkPage({
                     title={work.title}
                   />
                 ) : null}
-              </div>
-            </section>
-
-            <section className="detail-body">
-              {work.summary?.trim() && work.summary !== work.subtitle ? (
-                <details className="detail-summary" open>
-                  <summary>{t('简介')}</summary>
-                  <p className="lead">{work.summary}</p>
-                  <TranslateText text={work.summary} />
-                </details>
-              ) : null}
-
-              {tags}
-
-              <details className="detail-secondary">
-                <summary>{t('更多')}</summary>
                 {work.tags?.length ? <TagPackReminder source={source} /> : null}
                 <WorkIdentityActions key={workIdentityKey({ source, id })} title={work.title} id={id} code={work.workCode} address={work.sourceUrl} />
               </details>
@@ -531,7 +516,7 @@ export function WorkPage({
                           href={chapterHref(chapter)}
                           onClick={(event) => openChapter(event, chapter)}
                         >
-                          <span>{chapter.title}</span>
+                          <span>{!chapter.nodeType && chapter.title !== chapter.chapterId ? <DiscoveryTitle source={source} text={chapter.title} /> : chapter.title}</span>
                           <span className="chapter-state">
                             {t(
                               (
@@ -554,7 +539,7 @@ export function WorkPage({
                         </a>
                       ) : (
                         <span>
-                          {chapter.title}
+                          {!chapter.nodeType && chapter.title !== chapter.chapterId ? <DiscoveryTitle source={source} text={chapter.title} /> : chapter.title}
                           <small className="chapter-state">{t('当前来源能力不支持站内阅读或播放')}</small>
                         </span>
                       )

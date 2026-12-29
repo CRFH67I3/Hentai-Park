@@ -26,6 +26,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -35,6 +38,7 @@ internal class HomeShelves {
     var catalog by mutableStateOf<List<JSONObject>?>(null)
     var failed by mutableStateOf(false)
     var revision by mutableIntStateOf(0)
+    var refreshAfter = 0L
     val previews = mutableStateMapOf<String,HomeFeed>()
     var showBlocked by mutableStateOf(false)
     var translation by mutableStateOf(PageTranslation.Default)
@@ -72,6 +76,41 @@ internal fun JSONObject.filterAuthors(): List<String> = buildList {
 internal fun ContentFilter.matchItem(source: String, item: JSONObject): String? =
     workMatch(source,item.optString("id"),item.optString("title"),item.filterTags(),item.filterAuthors())
 
+private data class FilteredShelf(val generation: Int, val count: Int, val visible: List<JSONObject>)
+
+@Composable
+private fun filteredShelf(session: HomeFeed, source: String, rules: String?, dates: LongRange?): State<FilteredShelf> {
+    val result = remember(session, rules, dates) { mutableStateOf(FilteredShelf(-1, 0, emptyList())) }
+    LaunchedEffect(session, rules, dates) {
+        if (rules == null && dates == null) return@LaunchedEffect
+        withContext(Dispatchers.Default) {
+            rules?.let { ContentFilter(it) }.use { filter ->
+                var last = FilteredShelf(-1, 0, emptyList())
+                snapshotFlow { session.generation to session.items.toList() }.collect { (generation, items) ->
+                    val before = last.takeIf { it.generation == generation && it.count <= items.size }
+                    val added = items.subList(before?.count ?: 0, items.size).filter {
+                        ensureActive()
+                        filter?.matchItem(source, it) == null &&
+                            (dates == null || it.workDay()?.let(dates::contains) == true)
+                    }
+                    last = FilteredShelf(generation, items.size, before?.visible.orEmpty() + added)
+                    withContext(Dispatchers.Main.immediate) {
+                        if (session.generation == generation) result.value = last
+                    }
+                }
+            }
+        }
+    }
+    return remember(session, rules, dates) {
+        derivedStateOf {
+            when {
+                rules == null && dates == null -> FilteredShelf(session.generation, session.items.size, session.items.toList())
+                result.value.generation == session.generation -> result.value
+                else -> FilteredShelf(session.generation, 0, emptyList())
+            }
+        }
+    }
+}
 @Composable
 internal fun LoadHomeSites(home: HomeShelves, prefs: ReaderPreferences, active: Boolean) {
     val context = LocalContext.current
@@ -135,28 +174,32 @@ internal fun LazyListScope.homeShelves(home: HomeShelves, store: ProgressStore, 
         val firstDomain = count == 0
         val heading: @Composable () -> Unit = {
             Column(Modifier.fillMaxWidth().padding(top = if (inlineDomains) 0.dp else if (firstDomain) ParkGap.xs else ParkGap.m)) {
-                val config = LocalConfiguration.current
-                val stacked = config.screenWidthDp / config.fontScale < 300
                 val title = prefs.tr(domainNames.getValue(category))
-                if (stacked) Text(title, Modifier.padding(horizontal = ParkGap.page),
-                    style = MaterialTheme.typography.titleMedium, fontFamily = FontFamily.Serif, fontWeight = FontWeight.SemiBold)
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(start = ParkGap.page, end = ParkGap.iconEdge),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (stacked) Spacer(Modifier.weight(1f)) else Text(
-                        text = title,
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontFamily = FontFamily.Serif,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        Modifier.weight(1f).heightIn(min = 48.dp)
+                            .clickable(role = Role.Button, onClickLabel = prefs.tr("进入域")) { enter(category) }
+                            .padding(vertical = ParkGap.s),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = title,
+                            modifier = Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.width(ParkGap.xs))
+                        Icon(painterResource(R.drawable.settings_next), null, Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     val choices = configurable[category].orEmpty()
                     if (choices.isNotEmpty()) FeaturedSite(home, prefs, choices)
                     if (sites.size > 1) ShelfToggle(prefs, category, true, expanded)
-                    ParkTool(prefs.tr("进入域")) { enter(category) }
                 }
                 if (!inlineDomains) HorizontalDivider(
                     modifier = Modifier.padding(horizontal = 16.dp),
@@ -284,7 +327,7 @@ private fun HomeShelf(home: HomeShelves, store: ProgressStore, prefs: ReaderPref
     val id = site.getString("key")
     val name = site.optString("name", id)
     val visible = id !in prefs.hiddenHomeSources
-    val arguments = remember(site) { site.entryArguments() }
+    val arguments = remember(site, prefs.homePreferLatest) { site.entryArguments(prefs.homePreferLatest) }
     @Composable
     fun Header(retryInline: (() -> Unit)? = null) {
         Row(
@@ -327,9 +370,13 @@ private fun HomeShelf(home: HomeShelves, store: ProgressStore, prefs: ReaderPref
         return
     }
     val context = LocalContext.current
-    val session = remember(home, id, arguments, home.revision) {
-        home.previews[id]?.takeIf { it.arguments == arguments }
-            ?: HomeFeed(arguments, store.takeUnless { prefs.incognito }).also { home.previews[id] = it }
+    val feed = site.homeFeedSpec(prefs.homePreferLatest) ?: return
+    val preset = prefs.filterPreset(JSONArray().put(id).put(feed.getString("key")).toString())
+    val saved = remember(preset) { preset?.toString() }
+    val session = remember(home, id, arguments, saved, home.revision) {
+        home.previews[id]?.takeIf { it.defaults == arguments && it.preset == saved }
+            ?: HomeFeed(arguments, store.takeUnless { prefs.incognito }, home.refreshAfter, feed, saved)
+                .also { home.previews[id] = it }
     }
     val position = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -341,13 +388,12 @@ private fun HomeShelf(home: HomeShelves, store: ProgressStore, prefs: ReaderPref
         }
     }
     val retry = { scope.launch { load(retry = true) }; Unit }
-    val rows by remember(session,home.showBlocked,prefs.filterJson) {
-        derivedStateOf {
-            if (home.showBlocked || !prefs.hasBlockRules) session.items.toList()
-            else prefs.contentFilter().use { filter -> session.items.filter { filter.matchItem(id,it)==null } }
-        }
-    }
-    LaunchedEffect(session,active,home.showBlocked,prefs.filterJson) {
+    val rules = prefs.filterJson.takeIf { !home.showBlocked && prefs.hasBlockRules }
+    val dates = remember(preset) { preset?.filterDateRange() }
+    val filtered by filteredShelf(session, id, rules, dates)
+    val rows = filtered.visible
+    val filtering = filtered.count != session.items.size
+    LaunchedEffect(session, active, rules) {
         if (!active) return@LaunchedEffect
         var fills = 0
         var first = -1
@@ -355,19 +401,22 @@ private fun HomeShelf(home: HomeShelves, store: ProgressStore, prefs: ReaderPref
         snapshotFlow {
             val layout = position.layoutInfo
             val last = layout.visibleItemsInfo.lastOrNull()
-            val nearEnd = rows.isEmpty() || (last != null && last.index >= rows.lastIndex &&
-                last.offset + last.size - layout.viewportEndOffset < layout.viewportSize.width / 2)
+            val shown = filtered.visible
+            val nearEnd = (!session.deferredRefresh || shown.isEmpty() || position.canScrollBackward) &&
+                filtered.count == session.items.size && (shown.isEmpty() || (last != null &&
+                last.index >= shown.lastIndex && last.offset + last.size - layout.viewportEndOffset < layout.viewportSize.width / 2))
             // A whole page can be hidden by filters. Count raw progress so the
             // bounded fill below can still advance to the next visible page.
-            Triple(position.firstVisibleItemIndex, session.items.size, nearEnd)
+            Triple(position.firstVisibleItemIndex, filtered.count, nearEnd)
         }.collect { (index,_,nearEnd) ->
             if (index != first) { first=index; fills=0 }
-            // Refresh a restored snapshot once, independently of tail pagination.
+            // Restore once. The session decides whether this snapshot needs a network refresh.
             if (!refreshRequested && session.needsRefresh && !session.loading) {
                 refreshRequested = true
                 load()
                 return@collect
             }
+            // 纵向滚动重新挂载首屏时不重新请求；横向到尾部再取得实时分页游标。
             if (nearEnd && fills < 3) { fills++; load() }
         }
     }
@@ -404,7 +453,7 @@ private fun HomeShelf(home: HomeShelves, store: ProgressStore, prefs: ReaderPref
                 )
                 TextButton(onClick = retry) { Text(prefs.tr("重试")) }
             }
-            session.restoring || session.loading || (session.needsRefresh && !session.automaticPaused) -> WorkShelfSkeleton(site, prefs, viewport)
+            filtering || session.restoring || session.loading || (session.needsRefresh && !session.automaticPaused) -> WorkShelfSkeleton(site, prefs, viewport)
             else -> Failure("暂时没有内容", prefs::tr, retry)
         }
     } else {

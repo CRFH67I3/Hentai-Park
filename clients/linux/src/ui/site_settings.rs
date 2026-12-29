@@ -531,8 +531,24 @@ fn managed(shell: &Rc<Shell>, page: &Page, container: &gtk::Box, m: &Rc<Value>, 
     container.append(&toggle);
 }
 
+pub(super) fn open_favorites(shell: Rc<Shell>, key: String) {
+    let page = shell.page(&shell.tr("原站收藏"), false);
+    browse::manifest(shell, page, key, |shell, page, manifest| {
+        if manifest["capabilities"]["favorites"] == true {
+            render_favorites(shell, page, Rc::new(manifest));
+        } else {
+            page.body.append(&label(&shell.tr("暂无内容")));
+        }
+    });
+}
+
 fn favorites(shell: Rc<Shell>, m: Rc<Value>) {
     let page = shell.page(&shell.tr("原站收藏"), false);
+    render_favorites(shell, page, m);
+}
+
+fn render_favorites(shell: Rc<Shell>, page: Page, m: Rc<Value>) {
+    page.body.append(&label(&string(&m, "name")));
     if m["capabilities"]["favoriteFolders"] == true {
         let (s, m) = (shell.clone(), m.clone());
         let folder_bar = row(6);
@@ -563,7 +579,7 @@ fn favorites(shell: Rc<Shell>, m: Rc<Value>) {
                         continue;
                     }
                     let name = string(folder, "name");
-                    let title = name.clone();
+                    let title = format!("{} · {}", string(&m, "name"), name);
                     folder_bar.append(&pill_button(&name, move || {
                         let page = s.page(&title, false);
                         start_favorites_feed(s.clone(), page, m.clone(), Some(id.clone()));
@@ -606,6 +622,18 @@ fn start_favorites_feed(shell: Rc<Shell>, page: Page, manifest: Rc<Value>, folde
     let footer = column(8);
     footer.add_css_class("park-footer");
     footer.set_halign(gtk::Align::Center);
+    let search = gtk::SearchEntry::new();
+    search.set_placeholder_text(Some(&shell.tr("搜索已加载的收藏")));
+    let query = search.downgrade();
+    grid.set_filter_func(move |child| {
+        let Some(query) = query.upgrade() else { return true };
+        child.widget_name().to_lowercase().contains(&query.text().trim().to_lowercase())
+    });
+    let target = grid.downgrade();
+    search.connect_search_changed(move |_| {
+        if let Some(grid) = target.upgrade() { grid.invalidate_filter(); }
+    });
+    page.body.append(&search);
     page.body.append(&grid);
     page.body.append(&footer);
 
@@ -675,6 +703,12 @@ impl FavoritesFeed {
                         failure(&state.footer, &state.shell.app, e, move || {
                             retry.load_next(true)
                         });
+                        if e == "需要登录" && state.manifest["account"].is_object() {
+                            let (owner, site) = (state.shell.clone(), state.manifest.clone());
+                            state.footer.append(&button(&owner.tr("去登录"), move || {
+                                account(owner.clone(), site.clone());
+                            }));
+                        }
                         return;
                     }
                 };
@@ -725,7 +759,10 @@ impl FavoritesFeed {
                         false,
                         &covers,
                     );
-                    state.grid.insert(&card, -1);
+                    let child = gtk::FlowBoxChild::new();
+                    child.set_widget_name(&string(item,"title"));
+                    child.set_child(Some(&card));
+                    state.grid.insert(&child, -1);
                 }
                 if !covers.borrow().is_empty() {
                     browse::load_source_covers(

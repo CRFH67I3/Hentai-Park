@@ -1,3 +1,4 @@
+import { DiscoveryTitle } from '../discovery-translation.js';
 import { useEffect, useRef, useState } from 'react';
 import { EmptyState, StatusMessage } from '@hentai-park/design-system';
 import { api, type AlbumItem } from '../api.js';
@@ -128,7 +129,7 @@ export function AlbumPage({
 
   return (
     <>
-      <PageHeader title={t('相册')} description={t('按原站顺序浏览高密度媒体画廊，图片与视频支持同流全屏预览。')}>
+      <PageHeader title={t('相册')}>
         <a
           className="navigation-link"
           href={'/source/' + encodeURIComponent(source)}
@@ -160,9 +161,10 @@ export function AlbumPage({
                 })}
               </div>
               {caps.subscription ? (
-                <form
+                <form className="album-target"
                   onSubmit={(event) => {
                     event.preventDefault();
+                    if (!target.trim()) return;
                     navigate(
                       '/album/' +
                         encodeURIComponent(source) +
@@ -175,11 +177,11 @@ export function AlbumPage({
                     {t('频道或用户目标')}
                     <input aria-label={t('相册目标')} required value={target} onChange={(event) => setTarget(event.target.value)} />
                   </label>
-                  <button className="primary-link">{t('打开目标相册')}</button>
+                  <button className="primary-link" disabled={!target.trim()}>{t('打开目标相册')}</button>
                 </form>
               ) : null}
               {!scope ? <p role="status">{t('选择目录，或从站内搜索/筛选打开相册。')}</p> : null}
-              <div className="reader-controls album-filters">
+              {scope && <div className="reader-controls album-filters">
                 <label>
                   {t('每行数量')}
                   <select
@@ -217,8 +219,8 @@ export function AlbumPage({
                   {t('日期范围')}{(from || to) && ' · ' + [from, to].filter(Boolean).join(' – ')}
                 </button>
                 {(from || to) && <button className="chip" onClick={() => { setFrom(''); setTo(''); setDateDraft(undefined); }}>{t('清除日期')}</button>}
-              </div>
-              {dateDraft && (
+              </div>}
+              {scope && dateDraft && (
                 <form className="reader-controls" onSubmit={(event) => {
                   event.preventDefault();
                   setFrom(dateDraft.from); setTo(dateDraft.to); setDateDraft(undefined);
@@ -280,7 +282,7 @@ export function AlbumPage({
                     <div className="section-header" style={{ marginBottom: 8 }}>
                       <h2 style={{ margin: 0, fontSize: 16 }}>
                           <a href={href} onClick={(event) => navigateClick(event, navigate, href)}>
-                            {row.title}
+                            <DiscoveryTitle text={row.title} />
                           </a>
                       </h2>
                       <button
@@ -299,7 +301,7 @@ export function AlbumPage({
                     </p>
                     {open ? (
                       <>
-                        {row.text ? <p className="article-text">{row.text}</p> : null}
+                        {row.text ? <p className="article-text"><DiscoveryTitle text={row.text} /></p> : null}
                         <div
                           className="album-media-grid"
                           style={{

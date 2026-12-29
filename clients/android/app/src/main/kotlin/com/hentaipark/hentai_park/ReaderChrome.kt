@@ -1,6 +1,5 @@
 package com.hentaipark.hentai_park
 
-import android.animation.ValueAnimator
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.animation.core.CubicBezierEasing
@@ -16,6 +15,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
@@ -49,7 +50,7 @@ internal object ReaderMotion {
     val Emphasized = CubicBezierEasing(0.2f, 0f, 0f, 1f)
     val Standard = CubicBezierEasing(0.33f, 1f, 0.68f, 1f)
 
-    fun duration(ms: Int): Int = if (ValueAnimator.areAnimatorsEnabled()) ms else 0
+    fun duration(ms: Int): Int = if (motionAllowed()) ms else 0
 }
 
 internal object ReaderPalette {
@@ -75,13 +76,16 @@ internal fun showParkToast(context: Context, message: String) {
     Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
 }
 
+// The host, not the reading paper, supplies the system bar background on inset routes.
+internal val LocalInsetReader = staticCompositionLocalOf { false }
 @Composable
 internal fun ReaderTheme(
     prefs: ReaderPreferences,
     dark: Boolean = true,
     content: @Composable () -> Unit,
 ) {
-    val scheme = remember(dark, prefs.accent) { parkColors(dark, prefs.accent) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scheme = remember(dark, prefs.accentSeed) { parkColors(context, dark, prefs.accentSeed) }
     MaterialTheme(colorScheme = scheme, shapes = parkShapes, content = content)
 }
 
@@ -105,6 +109,7 @@ internal fun ReaderChrome(
     fade: Boolean = false,
     actions: @Composable RowScope.() -> Unit = {},
     bottom: (@Composable () -> Unit)? = null,
+    onBottomMeasured: ((Int) -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val animMs = ReaderMotion.duration(ReaderMotion.MEDIUM_MS)
@@ -266,15 +271,30 @@ internal fun ReaderChrome(
                     modifier = topModifier,
                     color = barColor,
                     contentColor = foreground,
-                ) { topContent() }
+                    shadowElevation = 2.dp,
+                ) {
+                    Column(Modifier.fillMaxWidth()) {
+                        topContent()
+                        HorizontalDivider(thickness = 0.5.dp, color = foreground.copy(alpha = 0.12f))
+                    }
+                }
             }
         }
 
         // Bottom Floating Card / Scrim Bar
-        if (bottom != null && (visible || progress > 0.001f)) {
+        val showBottom = visible || progress > 0.001f
+        if (bottom != null && (showBottom || onBottomMeasured != null)) {
             val bottomModifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
+                // Measure the end-of-chapter clearance before the first toggle. An unplaced
+                // slider cannot take pointer or keyboard input while the chrome is hidden.
+                .layout { measurable, constraints ->
+                    val panel = measurable.measure(constraints)
+                    layout(panel.width, panel.height) {
+                        if (showBottom) panel.placeRelative(0, 0)
+                    }
+                }
                 .graphicsLayer {
                     translationY = size.height * 1.2f * (1f - progress)
                     alpha = bottomAlpha
@@ -316,7 +336,8 @@ internal fun ReaderChrome(
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .widthIn(max = 720.dp),
+                            .widthIn(max = 720.dp)
+                            .onSizeChanged { onBottomMeasured?.invoke(it.height) },
                         shape = RoundedCornerShape(ParkRadii.large),
                         color = panelColor,
                         contentColor = foreground,
@@ -681,7 +702,7 @@ internal fun ParkEmptyState(
             Spacer(Modifier.height(ParkGap.s))
             Text(
                 text = message,
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodyMedium.copy(lineBreak = androidx.compose.ui.text.style.LineBreak.Heading),
                 color = colors.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )

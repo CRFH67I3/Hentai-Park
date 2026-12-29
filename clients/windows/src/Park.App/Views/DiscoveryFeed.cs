@@ -16,11 +16,14 @@ internal static class DiscoveryFeed
     private sealed class DiscoveryFeedSession
     {
         public required string ContextKey { get; init; }
+        public string? FeedKey { get; init; }
         public List<WorkItem> Items { get; } = [];
         public HashSet<string> SeenUids { get; } = new(StringComparer.Ordinal);
         public HashSet<string> SeenCursors { get; } = new(StringComparer.Ordinal);
         public int FirstBatchSize { get; set; }
         public double LockedAspect { get; set; } = CoverLayoutHelper.PortraitAspect;
+        public long Revision { get; private set; }
+        public long UpdatedAt { get; set; }
         public int NextPage { get; set; } = 1;
         public string? Cursor { get; set; }
         public bool HasNext { get; set; } = true;
@@ -31,6 +34,7 @@ internal static class DiscoveryFeed
 
         public void Reset()
         {
+            Revision++;
             Items.Clear();
             SeenUids.Clear();
             SeenCursors.Clear();
@@ -55,7 +59,7 @@ internal static class DiscoveryFeed
         _hooksAttached = true;
         AppSettings.Instance.Changed += (_, key) =>
         {
-            if (key is "dataSavingMode" or "homeDimension" or "homeMedia")
+            if (key is "dataSavingMode" or "homeDimension" or "homeMedia" or "incognito")
                 InvalidateAll();
         };
         AppHost.Instance.Sources.SourcesChanged += InvalidateAll;
@@ -73,20 +77,24 @@ internal static class DiscoveryFeed
         }
         catch
         {
-            return AppHost.Instance.Sources.GetSource(sourceKey)?.ScriptSha256 ?? string.Empty;
+            return Guid.NewGuid().ToString();
         }
     }
 
     private static DiscoveryFeedSession GetOrCreateSession(string sourceKey, double defaultAspect)
     {
         EnsureHooks();
+        var feed = AppHost.Instance.Sources.GetSource(sourceKey)?.Manifest.OpeningFeed(AppSettings.Instance.HomePreferLatest);
+        if (AppSettings.Instance.Incognito)
+            return new DiscoveryFeedSession { ContextKey = string.Empty, FeedKey = feed, LockedAspect = defaultAspect };
         var ctx = BuildContextKey(sourceKey);
         return Sessions.AddOrUpdate(
             sourceKey,
-            _ => new DiscoveryFeedSession { ContextKey = ctx, LockedAspect = defaultAspect },
-            (_, existing) => existing.ContextKey == ctx
+            _ => new DiscoveryFeedSession { ContextKey = ctx, FeedKey = feed, LockedAspect = defaultAspect },
+            (_, existing) => existing.ContextKey == ctx && existing.FeedKey == feed &&
+                (!existing.Initialized || Environment.TickCount64 - existing.UpdatedAt < 900_000)
                 ? existing
-                : new DiscoveryFeedSession { ContextKey = ctx, LockedAspect = defaultAspect });
+                : new DiscoveryFeedSession { ContextKey = ctx, FeedKey = feed, LockedAspect = defaultAspect });
     }
 
     internal static FrameworkElement Create(
@@ -237,16 +245,17 @@ internal static class DiscoveryFeed
                 else if (session.LastError is not null)
                 {
                     var verify = VerificationView.Action(session.LastError, RetryAsync);
-                    var errRow = new StackPanel
+                    var errRow = new FlowWrapPanel
                     {
-                        Orientation = Orientation.Horizontal,
-                        Spacing = 12,
+                        VerticalSpacing = 8,
+                        HorizontalSpacing = 12,
                         VerticalAlignment = VerticalAlignment.Center,
-                        Padding = new Thickness(4, 12, 4, 12),
+                        Margin = new Thickness(4, 12, 4, 12),
                     };
                     errRow.Children.Add(new TextBlock
                     {
                         Text = verify is null ? L.Tr("加载失败") : L.Tr("站点验证暂未完成"),
+                        TextWrapping = TextWrapping.Wrap,
                         Foreground = ParkTheme.Current.OnSurfaceVariant,
                         VerticalAlignment = VerticalAlignment.Center,
                     });
@@ -255,16 +264,17 @@ internal static class DiscoveryFeed
                 }
                 else
                 {
-                    var emptyRow = new StackPanel
+                    var emptyRow = new FlowWrapPanel
                     {
-                        Orientation = Orientation.Horizontal,
-                        Spacing = 10,
+                        VerticalSpacing = 8,
+                        HorizontalSpacing = 10,
                         VerticalAlignment = VerticalAlignment.Center,
-                        Padding = new Thickness(4, 10, 4, 10),
+                        Margin = new Thickness(4, 10, 4, 10),
                     };
                     emptyRow.Children.Add(new TextBlock
                     {
                         Text = L.Tr("没有结果"),
+                        TextWrapping = TextWrapping.Wrap,
                         Foreground = ParkTheme.Current.OnSurfaceVariant,
                         VerticalAlignment = VerticalAlignment.Center,
                     });
@@ -331,7 +341,7 @@ internal static class DiscoveryFeed
 
             if (!append)
             {
-                session.Reset();
+                if (manual || session.Initialized) session.Reset();
                 RenderFromSession(resetRow: true);
             }
             else
@@ -339,15 +349,24 @@ internal static class DiscoveryFeed
                 UpdateTail();
             }
 
+            var revision = session.Revision;
+            var reqPage = append ? session.NextPage : 1;
+            bool Superseded() => revision != session.Revision || session.NextPage != reqPage;
             try
             {
+                if (!manual && !append)
+                {
+                    await Task.Delay(250, request.Token);
+                    if (!visible || !shelf.IsLoaded) return;
+                }
                 await ShelfLoadGate.WaitAsync(request.Token);
                 WorkPage page;
                 try
                 {
-                    var reqPage = append ? session.NextPage : 1;
+                    if (!manual && (!visible || !shelf.IsLoaded)) return;
+                    if (Superseded()) { RenderFromSession(resetRow: !append); return; }
                     var reqCursor = append ? session.Cursor : null;
-                    page = await AppHost.Instance.Sources.FetchFeedAsync(source, page: reqPage, cursor: reqCursor, ct: request.Token, resume: resume);
+                    page = await AppHost.Instance.Sources.FetchFeedAsync(source, session.FeedKey, page: reqPage, cursor: reqCursor, ct: request.Token, resume: resume);
                 }
                 finally
                 {
@@ -356,6 +375,8 @@ internal static class DiscoveryFeed
 
                 if (request.IsCancellationRequested || !shelf.IsLoaded) return;
 
+                if (Superseded()) { RenderFromSession(resetRow: !append); return; }
+                session.UpdatedAt = Environment.TickCount64;
                 // Flatten BOTH page.Items and page.Sections, deduplicating by Uid (matching Android HomeFeed.kt)
                 var incoming = new List<WorkItem>(page.Items.Count);
                 foreach (var sec in page.Sections) incoming.AddRange(sec.Items);
@@ -411,8 +432,9 @@ internal static class DiscoveryFeed
             catch (Exception) when (request.IsCancellationRequested) { }
             catch (Exception error)
             {
-                if (!request.IsCancellationRequested)
+                if (!request.IsCancellationRequested && !Superseded())
                 {
+                    session.UpdatedAt = Environment.TickCount64;
                     session.LastError = error;
                     session.Initialized = true;
                     RenderFromSession(resetRow: false);
@@ -495,6 +517,25 @@ internal static class DiscoveryFeed
             if (!session.Initialized && session.LastError is null) _ = LoadPageAsync(append: false);
         }
 
+        // Follow the latest-first switch. Rows whose site keeps the same feed stay as they are.
+        void SyncFeed()
+        {
+            var current = GetOrCreateSession(source, defaultAspect);
+            if (current.FeedKey == session.FeedKey) return;
+            CancelPending();
+            session = current;
+            autoFillsSinceScroll = 0;
+            restorePending = true;
+            if (!session.Initialized) RenderFromSession(resetRow: true);
+            ShowVisibleShelf();
+        }
+
+        void SettingChanged(SettingsDomain domain, string key)
+        {
+            if (key == "homePreferLatest")
+                shelf.DispatcherQueue.TryEnqueue(() => { if (shelf.IsLoaded) SyncFeed(); });
+        }
+
         shelf.EffectiveViewportChanged += (sender, e) =>
         {
             var rect = e.EffectiveViewport;
@@ -513,6 +554,9 @@ internal static class DiscoveryFeed
             }
             UpdateLayout();
             reload.Add(Refresh);
+            AppSettings.Instance.Changed -= SettingChanged;
+            AppSettings.Instance.Changed += SettingChanged;
+            SyncFeed();
             ShowVisibleShelf();
         };
 
@@ -522,6 +566,7 @@ internal static class DiscoveryFeed
             pageScroll = null;
             restorePending = true;
             reload.Remove(Refresh);
+            AppSettings.Instance.Changed -= SettingChanged;
             CancelPending();
         };
 

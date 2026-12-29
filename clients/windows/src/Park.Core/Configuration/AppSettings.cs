@@ -37,7 +37,7 @@ public sealed class AppSettings
             [
                 "themeMode", "seedColor", "useSystemAccent", "language", "refreshRate",
                 "gridColumns", "previewColumns", "albumColumns", "albumCollapsed", "desktopScale",
-                "domainOrder", "homeCategories", "homeDimension", "homeMedia",
+                "domainOrder", "homeCategories", "homeDimension", "homeMedia", "homePreferLatest",
                 "homeSources", "homeSourceOrder", "homeExpandedDomains", "homeHiddenSources",
             ],
             [SettingsDomain.Reader] =
@@ -86,7 +86,7 @@ public sealed class AppSettings
             [SettingsDomain.Search] =
             [
                 "rememberedFilters", "rankingSelection", "searchHistories", "tagDownloadReminders",
-                "tagDownloadIgnoredSources", "aggregateExcluded", "autoTranslateContent",
+                "tagDownloadIgnoredSources", "aggregateExcluded", "autoTranslateContent", "autoTranslateSearch",
                 "translateEngine", "translateTargets", "onlineSearchSuggestions",
             ],
             [SettingsDomain.Filter] =
@@ -155,7 +155,7 @@ public sealed class AppSettings
     {
         AppPaths.EnsureDirectories();
         var path = AppPaths.SettingsFile;
-        if (!File.Exists(path))
+        if (!File.Exists(path) && !File.Exists(path + ".recovery"))
         {
             lock (_lock)
             {
@@ -165,22 +165,23 @@ public sealed class AppSettings
             return;
         }
 
-        var raw = await File.ReadAllTextAsync(path, ct).ConfigureAwait(false);
-        JsonNode? parsed;
+        var raw = File.Exists(path) ? await File.ReadAllTextAsync(path, ct).ConfigureAwait(false) : "";
+        JsonObject values;
         try
         {
-            parsed = JsonNode.Parse(raw);
+            values = JsonNode.Parse(raw) as JsonObject ?? throw new JsonException();
         }
         catch (JsonException)
         {
-            // Preserve damaged original file with unique name per DEVELOPMENT.md
-            var backupCorrupt = $"{path}.corrupt.{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
-            File.Copy(path, backupCorrupt, overwrite: false);
-            throw;
+            if (File.Exists(path) && !File.Exists(path + ".corrupt"))
+                File.Copy(path, path + ".corrupt", overwrite: false);
+            if (!File.Exists(path + ".recovery")) throw;
+            raw = await File.ReadAllTextAsync(path + ".recovery", ct).ConfigureAwait(false);
+            values = JsonNode.Parse(raw) as JsonObject ?? throw new JsonException();
+            await AppPaths.WriteTextAtomicAsync(path, raw, ct).ConfigureAwait(false);
         }
 
-        var values = parsed as JsonObject ?? [];
-        // Windows follows the system proxy. Retire any legacy address and credentials.
+        // Retire legacy credentials. The local override lives outside portable preferences.
         var removedProxy = values.Remove("proxy");
         lock (_lock)
         {
@@ -188,6 +189,20 @@ public sealed class AppSettings
             FreshInstall = _values.Count == 0;
         }
         if (removedProxy) await FlushAsync(ct).ConfigureAwait(false);
+        else if (!File.Exists(path + ".recovery") ||
+                 await File.ReadAllTextAsync(path + ".recovery", ct).ConfigureAwait(false) != raw)
+        {
+            if (File.Exists(path + ".recovery")) File.Delete(path + ".recovery");
+            await SaveRecoveryCopyAsync(path, raw).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task SaveRecoveryCopyAsync(string path, string json)
+    {
+        // The primary is already durable. A missing mirror is rebuilt at the next startup.
+        try { await AppPaths.WriteTextAtomicAsync(path + ".recovery", json, CancellationToken.None).ConfigureAwait(false); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     public JsonObject? RememberedFilters(string scope)
@@ -196,6 +211,7 @@ public sealed class AppSettings
             return (_values["rememberedFilters"] as JsonObject)?[scope]?.DeepClone() as JsonObject;
     }
 
+    public bool AutoTranslateSearch { get => GetBool("autoTranslateSearch", false); set => Set("autoTranslateSearch", value); }
     public bool AutoTranslateContent { get => GetBool("autoTranslateContent", false); set => Set("autoTranslateContent", value); }
     public bool TagDownloadReminders
     {
@@ -296,6 +312,19 @@ public sealed class AppSettings
         set => Set("libraryDisplay", value ? "grid" : "list");
     }
 
+    public bool VoiceBackgroundPlayback
+    {
+        get => GetBool("voiceBackgroundPlayback", false);
+        set => Set("voiceBackgroundPlayback", value);
+    }
+
+    public int LibraryUpdateHours
+    {
+        get => Math.Max(0, GetInt32("libraryUpdateHours", 0));
+        set => Set("libraryUpdateHours", Math.Max(0, value));
+    }
+    public long LastLibraryUpdate => GetInt64("lastLibraryUpdate", 0);
+
     public void MarkLibraryChecked() => Set("lastLibraryUpdate", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
 
     public bool HistoryGrid
@@ -346,6 +375,12 @@ public sealed class AppSettings
     {
         get => GetString("homeMedia", "all");
         set => Set("homeMedia", value);
+    }
+
+    public bool HomePreferLatest
+    {
+        get => GetBool("homePreferLatest", false);
+        set => Set("homePreferLatest", value);
     }
 
     public ReaderPageMode ReaderMode
@@ -518,6 +553,13 @@ public sealed class AppSettings
         set => Set("incognito", value);
     }
 
+    public IReadOnlyList<string> AggregateExcluded
+    {
+        get => GetStringList("aggregateExcluded");
+        set => SetNode("aggregateExcluded", new JsonArray(value.Distinct(StringComparer.Ordinal)
+            .Select(key => JsonValue.Create(key)).ToArray()));
+    }
+
     public bool OnlineSearchSuggestions
     {
         get => GetBool("onlineSearchSuggestions", false);
@@ -630,24 +672,48 @@ public sealed class AppSettings
             return _values[authors ? "blockedAuthors" : "blockedWorks"]?.DeepClone() as JsonObject ?? [];
     }
 
-    public Task BlockIdentityAsync(Park.Core.Models.WorkItem work, string? author = null)
+    public sealed record BlockChange(bool Authors, string Identity, JsonNode? Before, JsonNode After);
+
+    public async Task<BlockChange?> BlockIdentityAsync(Park.Core.Models.WorkItem work, string? author = null)
     {
+        BlockChange change;
         lock (_lock)
         {
             var rules = BlockedIdentities(author is not null);
-            if (author is null) rules[work.Uid] = work.Title;
+            var identity = author == null ? work.Uid : work.Source + ":" + author.ToLowerInvariant();
+            var before = rules[identity]?.DeepClone();
+            if (author is null) rules[identity] = work.Title;
             else
             {
-                var identity = work.Source + ":" + author.ToLowerInvariant();
                 var rule = rules[identity] as JsonObject;
                 var works = rule?["works"] as JsonArray;
                 var known = works?.Select(node => node?.GetValue<string>()).OfType<string>().ToHashSet(StringComparer.Ordinal) ?? [];
-                known.Add(work.Uid);
-                rules[identity] = new JsonObject { ["name"] = author, ["works"] = new JsonArray(known.Select(id => JsonValue.Create(id)).ToArray()) };
+                if (!known.Add(work.Uid)) return null;
+                rule ??= new JsonObject();
+                rule["name"] = author;
+                rule["works"] = new JsonArray(known.Select(id => JsonValue.Create(id)).ToArray());
+                if (rules[identity] is not JsonObject) rules[identity] = rule;
             }
+            if (JsonNode.DeepEquals(before, rules[identity])) return null;
+            change = new BlockChange(author is not null, identity, before, rules[identity]!.DeepClone());
             SetNode(author is null ? "blockedWorks" : "blockedAuthors", rules);
-            return FlushAsync();
         }
+        await FlushAsync().ConfigureAwait(false);
+        return change;
+    }
+
+    public async Task<bool> UndoBlockAsync(BlockChange change)
+    {
+        lock (_lock)
+        {
+            var rules = BlockedIdentities(change.Authors);
+            if (!JsonNode.DeepEquals(rules[change.Identity], change.After)) return false;
+            if (change.Before == null) rules.Remove(change.Identity);
+            else rules[change.Identity] = change.Before.DeepClone();
+            SetNode(change.Authors ? "blockedAuthors" : "blockedWorks", rules);
+        }
+        await FlushAsync().ConfigureAwait(false);
+        return true;
     }
 
     public Task UnblockIdentityAsync(bool authors, string identity)
@@ -726,11 +792,14 @@ public sealed class AppSettings
         return result;
     }
 
-    private Task WriteCurrentAsync(CancellationToken ct)
+    private async Task WriteCurrentAsync(CancellationToken ct)
     {
         string json;
         lock (_lock) json=_values.ToJsonString();
-        return AppPaths.WriteTextAtomicAsync(AppPaths.SettingsFile,json,ct);
+        var path = AppPaths.SettingsFile;
+        File.Delete(path + ".recovery");
+        await AppPaths.WriteTextAtomicAsync(path,json,ct).ConfigureAwait(false);
+        await SaveRecoveryCopyAsync(path, json).ConfigureAwait(false);
     }
 
     public Task FlushAsync(CancellationToken ct=default)
@@ -745,6 +814,7 @@ public sealed class AppSettings
             var start=editRevision;
             return QueueLocked(async () => {
                 await WriteCurrentAsync(ct).ConfigureAwait(false);
+                File.Delete(AppPaths.SettingsFile + ".recovery");
                 await restore().ConfigureAwait(false);
                 var contents=await File.ReadAllTextAsync(AppPaths.SettingsFile,CancellationToken.None).ConfigureAwait(false);
                 var loaded=JsonNode.Parse(contents) as JsonObject ?? throw new JsonException();
@@ -762,6 +832,7 @@ public sealed class AppSettings
                     FreshInstall=false;
                 }
                 if (removedProxy) await WriteCurrentAsync(CancellationToken.None).ConfigureAwait(false);
+                else await SaveRecoveryCopyAsync(AppPaths.SettingsFile, contents).ConfigureAwait(false);
                 if(coversChanged)CoverPrivacyChanged?.Invoke();
                 if(privacyChanged)HistoryPrivacyChanged?.Invoke();
             });
@@ -783,6 +854,34 @@ public sealed class AppSettings
         {
             return _values[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : fallback;
         }
+    }
+
+    public JsonObject GetRankingSelection()
+    {
+        lock (_lock)
+            return _values["rankingSelection"] is JsonObject selection
+                ? (JsonObject)selection.DeepClone()
+                : new JsonObject();
+    }
+
+    public void UpdateRankingSelection(Action<JsonObject> mutate)
+    {
+        JsonObject next;
+        lock (_lock)
+        {
+            next = _values["rankingSelection"] is JsonObject selection
+                ? (JsonObject)selection.DeepClone()
+                : new JsonObject();
+        }
+        mutate(next);
+        SetNode("rankingSelection", next);
+    }
+
+    public string RankingDetailDestination(string category)
+    {
+        lock (_lock)
+            return _values["rankingSelection"] is JsonObject selection && selection["detailSources"] is JsonObject byCategory &&
+                byCategory[category] is JsonValue value && value.TryGetValue<string>(out var source) ? source : "";
     }
 
     public string MetadataSearchDestination(string category)

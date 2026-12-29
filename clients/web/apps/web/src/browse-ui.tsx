@@ -93,55 +93,6 @@ export function MediaPlaceholderIcon({ mediaKind, category }: { mediaKind?: stri
   );
 }
 
-export function ViewModeToggle<T extends 'grid' | 'list' | 'grouped'>({
-  value,
-  onChange,
-  options,
-  ariaLabel,
-}: {
-  value: T;
-  onChange: (next: T) => void;
-  options?: ReadonlyArray<{ value: T; label: string }>;
-  ariaLabel?: string;
-}) {
-  const list = (options ?? [
-    { value: 'grid' as T, label: t('网格') },
-    { value: 'list' as T, label: t('列表') },
-  ]);
-  return (
-    <div className="segmented-tabs view-mode-toggle" role="group" aria-label={ariaLabel ?? t('视图')}>
-      {list.map((option) => (
-        <button
-          key={option.value}
-          type="button"
-          className={`segmented-tab ${value === option.value ? 'active' : ''}`}
-          aria-pressed={value === option.value}
-          onClick={() => onChange(option.value)}
-        >
-          {option.value === 'grid' ? (
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-              <rect x="3" y="3" width="7" height="7" rx="1" />
-              <rect x="14" y="3" width="7" height="7" rx="1" />
-              <rect x="3" y="14" width="7" height="7" rx="1" />
-              <rect x="14" y="14" width="7" height="7" rx="1" />
-            </svg>
-          ) : option.value === 'list' ? (
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-              <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />
-            </svg>
-          ) : (
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
-              <rect x="3" y="4" width="18" height="6" rx="1.5" />
-              <rect x="3" y="14" width="18" height="6" rx="1.5" />
-            </svg>
-          )}
-          <span>{option.label}</span>
-        </button>
-      ))}
-    </div>
-  );
-}
-
 export const categoryLabels: Record<string, string> = {feed:'吃瓜',doujin:'本子',anime:'里番',aiDrama:'AI短剧',jav:'JAV',adult:'成人视频',shortvideo:'短视频',recording:'录播',gallery:'三次元美图',illustration:'二次元美图',game:'游戏资源',onlineGame:'在线游戏',other:'创作社区',live:'直播',novel:'小说',tavern:'酒馆',asmr:'音声'};
 export const domainOrder = [...publicDomainOrder];
 export function categoryInScope(category:string,dimension:string,media:string) {
@@ -162,6 +113,7 @@ export function ContentShelf({
   renderItem,
   navigate,
   heading = true,
+  action,
   local = false,
   onReachEnd,
   loadingMore = false,
@@ -171,6 +123,7 @@ export function ContentShelf({
   renderItem: (work: ApiWork, coverAspect: number) => ReactNode;
   navigate: (url: string) => void;
   heading?: boolean;
+  action?: ReactNode;
   local?: boolean;
   onReachEnd?: () => void;
   loadingMore?: boolean;
@@ -257,8 +210,9 @@ export function ContentShelf({
       aria-label={shelf.title}
     >
       <div className="section-header">
-        <div>{heading ? <h3>{shelf.title}</h3> : null}</div>
+        <div>{heading ? (action ? <h2>{shelf.title}</h2> : <h3>{shelf.title}</h3>) : null}</div>
         <div className="shelf-actions">
+          {action}
           {scrollable ? (
             <>
               <button
@@ -364,10 +318,14 @@ export function FeatureIcon({ name }: { name: 'rankings' | 'reverse' }) {
 export function NavigationIcon({ name }: { name: string }) {
   const paths: Record<string, string> = {
     '/discover': 'm3 10 9-7 9 7v10H3Z M9 20v-7h6v7',
+    'translate': 'M3 5h12M9 2v3m4 0C12 11 8 15 3 17m2-9c1 3 3 5 6 7m1 6 5-12 5 12m-8-4h6',
     'scope': 'M3 7h4m4 0h10M3 17h10m4 0h4M7 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M13 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
     'grid': 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
     'list': 'M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11',
     'more': 'M4 12h1m6.5 0h1m6.5 0h1',
+    'up': 'm5 15 7-7 7 7',
+    'down': 'm5 9 7 7 7-7',
+    'info': 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18 M12 11v5 M12 8v.1',
     'favorite': 'M12 20 4.5 12.4C-1 6.7 7 0 12 6c5-6 13 .7 7.5 6.4Z',
     '/search': 'M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14 M15 15l6 6',
     '/library': 'M4 3v18 M9 3v18 M14 3v18 M18 3l4 17',

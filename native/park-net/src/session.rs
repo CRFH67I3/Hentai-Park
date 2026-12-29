@@ -41,9 +41,16 @@ impl Partition {
     }
 }
 
+fn is_ephemeral_cf_bot_cookie(name: &str) -> bool {
+    name.eq_ignore_ascii_case("__cf_bm") || name.eq_ignore_ascii_case("_cfuvid")
+}
+
 fn seed_entries(store: &CookieStore, domains: &[String]) -> Vec<(String, String)> {
     let mut rows = Vec::new();
     for c in store.iter_unexpired() {
+        if is_ephemeral_cf_bot_cookie(c.name()) {
+            continue;
+        }
         let host = match &c.domain {
             cookie_store::CookieDomain::HostOnly(h) | cookie_store::CookieDomain::Suffix(h) => h,
             _ => continue,
@@ -301,6 +308,16 @@ impl Session {
             .map(str::to_owned)
     }
 
+    /// 站点显式设置优先。验证得到的 UA 与 Cookie 一样，仅在当前会话与原 origin 内复用。
+    pub fn browser_user_agent(&self, url: &Url) -> Result<Option<String>, Error> {
+        if self.user_agent.is_some() || !self.purpose.credentials() {
+            return Ok(self.user_agent_string());
+        }
+        Ok(self
+            .verified_agent(url)?
+            .and_then(|value| value.to_str().ok().map(str::to_owned)))
+    }
+
     pub fn browser_seed(&self, domains: &[String]) -> Result<Vec<(String, String)>, Error> {
         if !self.purpose.credentials() {
             return Ok(Vec::new());
@@ -332,10 +349,30 @@ impl Session {
         let mut state = self.lock()?;
         let mut next = state.jar.clone();
         let mut changed = false;
+        let stale_ephemeral: Vec<(String, String, String)> = next
+            .iter_any()
+            .filter(|c| is_ephemeral_cf_bot_cookie(c.name()))
+            .filter_map(|c| {
+                let host = match &c.domain {
+                    cookie_store::CookieDomain::HostOnly(h)
+                    | cookie_store::CookieDomain::Suffix(h) => h.clone(),
+                    _ => return None,
+                };
+                Some((host, c.path.as_ref().to_owned(), c.name().to_owned()))
+            })
+            .collect();
+        for (host, path, name) in stale_ephemeral {
+            if next.remove(&host, &path, &name).is_some() {
+                changed = true;
+            }
+        }
         for line in cookies {
             let Ok(raw) = parse_webview_cookie(url, domains, line) else {
                 continue;
             };
+            if is_ephemeral_cf_bot_cookie(raw.name()) {
+                continue;
+            }
             let owned = cookie::Cookie::parse(raw.to_string()).map_err(|_| Error::Blocked)?;
             let same = state.jar.matches(url).into_iter().any(|existing| {
                 existing.name() == owned.name() && existing.value() == owned.value()
@@ -404,8 +441,8 @@ impl Session {
             .get(..7)
             .filter(|p| p.eq_ignore_ascii_case("cookie:"))
             .map_or(text, |_| &text[7..]);
-        for pair in text.split(';') {
-            let (name, value) = pair.trim().split_once('=').ok_or(Error::Blocked)?;
+        for pair in text.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let (name, value) = pair.split_once('=').ok_or(Error::Blocked)?;
             if http::HeaderName::from_bytes(name.as_bytes()).is_err()
                 || !names.insert(name)
                 || names.len() > 128
@@ -420,6 +457,9 @@ impl Session {
                 .path("/")
                 .build();
             next.insert_raw(&cookie, url).map_err(|_| Error::Blocked)?;
+        }
+        if names.is_empty() {
+            return Err(Error::Blocked);
         }
         state.commit(next)
     }
@@ -703,5 +743,58 @@ impl Sessions {
         };
         entries.insert(key, session.clone());
         Ok(session)
+    }
+}
+
+#[cfg(test)]
+mod ephemeral_cf_cookie_tests {
+    use super::*;
+
+    #[test]
+    fn browser_verification_sync_and_seed_exclude_ephemeral_cf_bot_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = Sessions::new(dir.path());
+        let session = sessions.partition("fanbox", Purpose::Source).unwrap();
+        let home = Url::parse("https://www.fanbox.cc/").unwrap();
+        let domains = vec!["fanbox.cc".to_owned()];
+
+        // Even if an older version persisted __cf_bm via native cookie header import,
+        // browser_seed must not re-inject it and sync_browser_verification must scrub it.
+        session
+            .import_cookie_header(&home, &domains, "FANBOXSESSID=6874116_ok; __cf_bm=old_bad")
+            .unwrap();
+        let seeded_before = session.browser_seed(&domains).unwrap();
+        assert!(seeded_before
+            .iter()
+            .any(|(_, h)| h.starts_with("FANBOXSESSID=6874116_ok")));
+        assert!(seeded_before
+            .iter()
+            .all(|(_, h)| !h.contains("__cf_bm") && !h.contains("_cfuvid")));
+
+        session
+            .sync_browser_verification(
+                &home,
+                &domains,
+                &[
+                    "__cf_bm=new_ephemeral; Domain=fanbox.cc; Path=/; Secure; HttpOnly".to_owned(),
+                    "_cfuvid=temp_id; Domain=fanbox.cc; Path=/; Secure; HttpOnly".to_owned(),
+                    "cf_clearance=verified_token; Domain=fanbox.cc; Path=/; Secure; HttpOnly"
+                        .to_owned(),
+                ],
+                "CleanUA",
+            )
+            .unwrap();
+
+        let jar_cookies = session.cookies(&home, &domains).unwrap();
+        assert_eq!(
+            jar_cookies.get("FANBOXSESSID").map(String::as_str),
+            Some("6874116_ok")
+        );
+        assert_eq!(
+            jar_cookies.get("cf_clearance").map(String::as_str),
+            Some("verified_token")
+        );
+        assert!(!jar_cookies.contains_key("__cf_bm"));
+        assert!(!jar_cookies.contains_key("_cfuvid"));
     }
 }

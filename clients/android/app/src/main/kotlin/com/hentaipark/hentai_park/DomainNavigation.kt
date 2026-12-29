@@ -34,15 +34,6 @@ import uniffi.park_ffi.StorageException
 internal val dimensionLabels = mapOf("all" to "全部", "twoD" to "二次元", "threeD" to "三次元")
 internal val mediaLabels = mapOf("all" to "全部", "image" to "图片", "video" to "视频", "voice" to "音声", "other" to "其他")
 
-internal fun homeScopeSummary(prefs: ReaderPreferences): String =
-    prefs.tr(
-        "聚合搜索：{dimension}、{media}",
-        mapOf(
-            "dimension" to prefs.tr(if (prefs.homeDimension == "all") "全部内容" else dimensionLabels.getValue(prefs.homeDimension)),
-            "media" to prefs.tr(if (prefs.homeMedia == "all") "全部类型" else mediaLabels.getValue(prefs.homeMedia)),
-        ),
-    )
-
 internal fun activeScopeFilterText(prefs: ReaderPreferences): String = buildList {
     if (prefs.homeDimension != "all") add(prefs.tr(dimensionLabels.getValue(prefs.homeDimension)))
     if (prefs.homeMedia != "all") add(prefs.tr(mediaLabels.getValue(prefs.homeMedia)))
@@ -70,10 +61,9 @@ internal fun HomeBar(
     val activeScope = activeScopeFilterText(prefs)
     val density = LocalDensity.current
     val measure = rememberTextMeasurer()
-    val labelStyle = MaterialTheme.typography.labelLarge
+    val brandStyle = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
     val subscriptions = prefs.tr("订阅")
-    val brandWidth = with(density) { measure.measure("HentaiPark", labelStyle).size.width.toDp() } + 16.dp
-    val subscriptionWidth = with(density) { measure.measure(subscriptions, labelStyle).size.width.toDp() } + 40.dp
+    val brandWidth = with(density) { measure.measure("HentaiPark", brandStyle).size.width.toDp() } + 16.dp
 
     BoxWithConstraints(
         modifier = Modifier
@@ -81,8 +71,8 @@ internal fun HomeBar(
             .padding(start = ParkGap.page, end = ParkGap.iconEdge),
     ) {
         val toolbarWidth = if (tabs == null) maxWidth else maxWidth - 320.dp
-        val showShortcuts = toolbarWidth >= brandWidth + 240.dp
-        val showSubscriptionLabel = toolbarWidth >= brandWidth + subscriptionWidth + (if (showShortcuts) 192.dp else 96.dp)
+        val showShortcuts = toolbarWidth >= maxOf(480.dp, brandWidth + 240.dp)
+        val compactTitle = tabs == null && toolbarWidth < brandWidth + 144.dp
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Box(
                 modifier = (if (tabs == null) Modifier.weight(1f) else Modifier.width(brandWidth))
@@ -97,31 +87,22 @@ internal fun HomeBar(
                 contentAlignment = Alignment.CenterStart,
             ) {
                 Text(
-                    text = "HentaiPark",
-                    style = MaterialTheme.typography.labelLarge,
+                    text = if (compactTitle) prefs.tr("发现") else "HentaiPark",
+                    style = brandStyle,
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
-                    color = colors.onSurfaceVariant,
+                    color = colors.onSurface,
                 )
             }
             if (tabs != null) Box(Modifier.weight(1f)) { tabs() }
-            if (showSubscriptionLabel) {
-                TextButton(
-                    onClick = onSubscriptions,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                    contentPadding = PaddingValues(horizontal = ParkGap.s),
-                    colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant),
-                ) {
-                    Icon(painterResource(R.drawable.subscription_alert), null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(ParkGap.xs))
-                    Text(subscriptions, style = labelStyle, maxLines = 1)
-                }
-            } else {
-                IconButton(onClick = onSubscriptions) {
-                    Icon(painterResource(R.drawable.subscription_alert), subscriptions, Modifier.size(20.dp),
-                        tint = colors.onSurfaceVariant)
-                }
+            IconButton(onClick = onSubscriptions) {
+                Icon(
+                    painterResource(R.drawable.subscription_alert),
+                    contentDescription = subscriptions,
+                    modifier = Modifier.size(22.dp),
+                    tint = colors.onSurfaceVariant,
+                )
             }
             if (showShortcuts) IconButton(onClick = onRankings) {
                 Icon(
@@ -140,19 +121,12 @@ internal fun HomeBar(
                 )
             }
             IconButton(onClick = onSearch) {
-                Box(
-                    modifier = Modifier
-                        .size(30.dp)
-                        .background(colors.surfaceContainer, CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        painterResource(R.drawable.search_action),
-                        contentDescription = prefs.tr("搜索"),
-                        modifier = Modifier.size(18.dp),
-                        tint = colors.onSurface,
-                    )
-                }
+                Icon(
+                    painterResource(R.drawable.search_action),
+                    contentDescription = prefs.tr("搜索"),
+                    modifier = Modifier.size(24.dp),
+                    tint = colors.onSurface,
+                )
             }
             Box {
                 IconButton(onClick = { menuExpanded = true }) {
@@ -236,20 +210,27 @@ internal fun DomainLinks(
     inline: Boolean = false,
     select: (String) -> Unit,
 ) {
+    val allSites = prefs.tr("全部站点")
+    val titleStyle = MaterialTheme.typography.labelLarge
+    val titleWidth = with(LocalDensity.current) { rememberTextMeasurer().measure(allSites, titleStyle).size.width.toDp() }
     BoxWithConstraints(if (inline) Modifier.fillMaxWidth().padding(horizontal = ParkGap.s) else Modifier.fillMaxWidth().pageGutter()) {
         val maxLinkWidth = maxWidth * 0.4f
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             DomainTabs(prefs, current, openScope, select, Modifier.weight(1f))
             if (current.isEmpty()) {
                 VerticalDivider(Modifier.height(20.dp))
-                TextButton(
+                if (titleWidth + 32.dp > maxLinkWidth) {
+                    IconButton(onClick = openAllSites) {
+                        Icon(painterResource(R.drawable.grid_action), contentDescription = allSites, modifier = Modifier.size(20.dp))
+                    }
+                } else TextButton(
                     onClick = openAllSites,
                     modifier = Modifier.heightIn(min = 48.dp).widthIn(max = maxLinkWidth),
                     contentPadding = PaddingValues(start = 10.dp),
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
                 ) {
-                    Text(prefs.tr("全部站点"), Modifier.weight(1f, fill = false),
-                        style = MaterialTheme.typography.labelLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(allSites, Modifier.weight(1f, fill = false),
+                        style = titleStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Icon(painterResource(R.drawable.settings_next), null, Modifier.size(16.dp))
                 }
             }

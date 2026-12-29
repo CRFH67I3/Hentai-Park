@@ -13,19 +13,24 @@ import {
 } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ConfirmProvider, StatusMessage, ToastHost, applySeedTheme } from '@hentai-park/design-system';
-import { chapterIdentityKey, workIdentityKey } from '@hentai-park/domain-model';
+import { workIdentityKey } from '@hentai-park/domain-model';
+import { progressIndex } from './progress-index.js';
 import './tokens.css';
 import './styles.css';
 import './controls.css';
 import './desktop.css';
+import './search-box.css';
 import './refactor-ux.css';
 import './mobile-browse.css';
+import './interaction.css';
 import appIcon from './app-icon.png';
-import { allPages, api, request, subscribeEvents, type Session } from './api.js';
+import { allPages, api, request, subscribeEvents, type DomainEvent, type Session } from './api.js';
 import {
   AppNavigate,
   CategoryCatalog,
+  CollectionCatalog,
   type LibraryCategory,
+  SettingsRoot,
   KeepAliveView,
   SourceCatalog,
   SourceNames,
@@ -36,6 +41,7 @@ import {
   type Route,
 } from './app/app-context.js';
 import { AppLockGate } from './app-lock.js';
+import { forgetLastSearch } from './shared/recent-search.js';
 import { clearBrowseSessions, handleBrowseSessionEvent } from './browse-session-cache.js';
 import { NavigationIcon, categoryLabels, domainHref, domainOrder } from './browse-ui.js';
 import { configureCoverCache } from './cover-image.js';
@@ -53,7 +59,7 @@ import {
   useSharedState,
   useThemeMode,
 } from './native.js';
-import { PageHeader, PageLoading, errorMessage, useAsync, useServerVersion } from './page-ui.js';
+import { RecoveryPage, PageLoading, errorMessage, useAsync, useServerVersion } from './page-ui.js';
 import { DiscoverPage } from './pages/discover-page.js';
 import { CommentLinkDestination } from './content-controls.js';
 import { PreferenceSettingsContext as PreferenceContext, PreferencesProvider, usePreferences } from './preferences.js';
@@ -126,7 +132,10 @@ function SessionGate() {
   const priorSession = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!session) return;
-    if (!session.authenticated || (priorSession.current && priorSession.current !== session.sessionId)) clearBrowseSessions();
+    if (!session.authenticated || (priorSession.current && priorSession.current !== session.sessionId)) {
+      clearBrowseSessions();
+      forgetLastSearch();
+    }
     priorSession.current = session.sessionId;
   }, [session?.sessionId, session?.authenticated]);
 
@@ -433,6 +442,18 @@ function WebOnboarding({ initial, session, onComplete }: { initial: Record<strin
   );
 }
 
+function BrowserProgress() {
+  const [stage, setStage] = useState('');
+  useEffect(() => {
+    const update = (event: Event) => setStage((event as CustomEvent).detail ?? '');
+    window.addEventListener('hp:browser-progress', update);
+    return () => window.removeEventListener('hp:browser-progress', update);
+  }, []);
+  const label = stage === 'challenge' ? t('正在自动处理人机验证')
+    : stage === 'confirmation' ? t('正在处理站点确认') : stage === 'resuming' ? t('正在重新请求内容') : '';
+  return label ? <div className="browser-progress chip" role="status">{label}</div> : null;
+}
+
 function App({ mode: _mode }: { mode: Session['mode'] }) {
   const language = useLanguage();
   const preferences = usePreferences();
@@ -450,6 +471,18 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
   );
   const [categoryAttempt, setCategoryAttempt] = useState(0);
   const categoryVersion = useServerVersion(['collection.changed', 'backup.restored', 'sync.required']);
+  // The shelf and collection buttons share one paginated read, independent of download failures.
+  const collection = useAsync(
+    signal => allPages(params => api.library(params, signal), signal),
+    [], undefined, { refreshKey: categoryVersion },
+  );
+  useEffect(() => {
+    if (!collection.data) return;
+    sharedStateStore.setState({
+      collections: Object.fromEntries(collection.data.map(item => [workIdentityKey({source: item.source, id: item.workId}), item])),
+      collectionsReady: true,
+    }, false);
+  }, [collection.data]);
   const categories = useAsync(
     (signal) => request<{ items: LibraryCategory[] }>('/api/v1/categories', { signal }),
     [], undefined, { refreshKey: categoryVersion + categoryAttempt },
@@ -536,14 +569,21 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
   }, [mobileOpen]);
 
   useEffect(() => {
-    if (mobileOpen) document.querySelector<HTMLAnchorElement>('#mobile-navigation nav a')?.focus();
+    if (!mobileOpen) return;
+    const drawer = document.getElementById('mobile-navigation');
+    drawer?.querySelector<HTMLButtonElement>('.nav-close')?.focus({ preventScroll: true });
+    if (drawer) drawer.scrollTop = 0;
+    const wide = matchMedia('(min-width: 840px)');
+    const dismiss = () => setMobileOpen(false);
+    wide.addEventListener('change', dismiss);
+    return () => wide.removeEventListener('change', dismiss);
   }, [mobileOpen]);
 
   const currentPath = location.split('?')[0]!.split('#')[0]!;
   const browsePage = /^\/(discover)?$/.test(currentPath)
     ? 'home'
-    : /^\/(domain|source|work)\//.exec(currentPath)?.[1];
-  const isConsuming = /^\/(?:read|watch)\//.test(currentPath);
+    : currentPath === '/sites' ? 'domain' : /^\/(domain|source|work|post)\//.exec(currentPath)?.[1];
+  const isConsuming = /^\/(?:read|watch|offline)\//.test(currentPath);
   const sidebarCollapsed = isConsuming ? readingCollapsed : navigationCollapsed;
   const isKeepAliveRoot =
     currentPath === '/' ||
@@ -591,75 +631,66 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     let generation = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let running = false;
-    let pending = false;
+    const pending = new Set<string>();
     const openedAt = Date.now();
-    const refresh = async () => {
-      if (running) {
-        pending = true;
-        return;
-      }
+    const refresh = async (types: string[] = ['sync.required']) => {
+      for (const type of types) pending.add(type);
+      if (running || !pending.size) return;
+      const batch = new Set(pending);
+      pending.clear();
+      // Unknown events, cursor gaps, imports and migrations must still reconcile the complete snapshot.
+      const full = [...batch].some(type => ![
+        'download.statusChanged', 'collection.changed', 'settings.changed', 'subscription.updated',
+        'subscription.contentSeen', 'chapter.progressed',
+      ].includes(type));
       running = true;
       const id = ++generation;
+      const historyChanged = full || batch.has('chapter.progressed');
+      const completeProgress = historyChanged ? progressIndex.beginSnapshot() : undefined;
       try {
-        const [library, history, downloads, settings] = await Promise.all([
-          allPages(api.library),
-          allPages(api.history),
-          allPages(api.downloads),
-          api.settings(),
+        const historyRead = historyChanged ? allPages(api.history) : undefined;
+        progressIndex.shareRead(historyRead);
+        const [history, downloads, settings] = await Promise.all([
+          historyRead,
+          full || batch.has('download.statusChanged') ? allPages(api.downloads) : undefined,
+          full || batch.has('settings.changed') ? api.settings() : undefined,
         ]);
-        if (!live || id !== generation) return;
-        void setLanguage(String(settings.settings.language ?? '')).catch((error) => setSyncError(errorMessage(error)));
-        configureCoverCache(Number(settings.settings.cacheLimitMb ?? 1024));
-        setThemeMode(resolveThemePreference(settings.settings.theme));
-        sharedStateStore.setState(
-          {
-            collections: Object.fromEntries(library.map((item) => [workIdentityKey({ source: item.source, id: item.workId }), item])),
-            collectionsReady: true,
-            downloads: Object.fromEntries(
-              downloads.map((item) => {
+        if (!live) return;
+        if (id !== generation) {
+          for (const type of batch) pending.add(type);
+          return;
+        }
+        completeProgress?.(history);
+        if (settings) {
+          void setLanguage(String(settings.settings.language ?? '')).catch((error) => setSyncError(errorMessage(error)));
+          configureCoverCache(Number(settings.settings.cacheLimitMb ?? 1024));
+          setThemeMode(resolveThemePreference(settings.settings.theme));
+        }
+        if (downloads || settings) {
+          sharedStateStore.setState({
+            ...(downloads && {
+              downloads: Object.fromEntries(downloads.map(item => {
                 const key = downloadKey(item);
-                return [key, { key, status: item.status, updatedAt: Date.parse(item.updatedAt ?? '') || 0 }];
-              }),
-            ),
-            progress: (() => {
-              const map: Record<string, { position: number; duration?: number; page?: number; pageCount?: number; updatedAt: number }> = {};
-              for (const item of history) {
-                const entry = {
-                  position: item.position ?? 0,
-                  duration: item.duration ?? undefined,
-                  page: item.page ?? undefined,
-                  pageCount: item.pageCount ?? undefined,
-                  updatedAt: Date.parse(item.updatedAt ?? '') || 0,
-                };
-                const workKey = workIdentityKey({ source: item.source, id: item.workId });
-                if (item.chapterId) {
-                  map[chapterIdentityKey({ source: item.source, workId: item.workId, chapterId: item.chapterId })] = entry;
-                }
-                const prevWork = map[workKey];
-                if (!prevWork || entry.updatedAt >= prevWork.updatedAt) {
-                  map[workKey] = entry;
-                }
-              }
-              return map;
-            })(),
-            incognito: settings.settings.incognito === true,
-            notificationsEnabled: settings.settings.notificationsEnabled === true,
-            blockedWords: Array.isArray(settings.settings.blockedWords)
-              ? settings.settings.blockedWords.filter((x): x is string => typeof x === 'string')
-              : [],
-            coverBlur: settings.settings.coverBlur === true,
-          },
-          false,
-        );
-        setSyncError('');
+                return [key, {key, status: item.status, updatedAt: Date.parse(item.updatedAt ?? '') || 0}];
+              })),
+            }),
+            ...(settings && {
+              incognito: settings.settings.incognito === true,
+              notificationsEnabled: settings.settings.notificationsEnabled === true,
+              blockedWords: Array.isArray(settings.settings.blockedWords)
+                ? settings.settings.blockedWords.filter((x): x is string => typeof x === 'string') : [],
+              coverBlur: settings.settings.coverBlur === true,
+            }),
+          }, false);
+        }
+        if (full) setSyncError('');
       } catch (error) {
+        if (live) progressIndex.shareRead(undefined);
         if (live) window.dispatchEvent(new CustomEvent('hp:sync-error', { detail: errorMessage(error) }));
       } finally {
+        completeProgress?.();
         running = false;
-        if (pending && live) {
-          pending = false;
-          schedule();
-        }
+        if (pending.size && live && !timer) void refresh([]);
       }
     };
 
@@ -671,17 +702,31 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     window.addEventListener('languagechange', themeChanged);
 
     const changedTypes = new Set<string>();
-    const schedule = (event?: Event | { eventType: string }) => {
-      const evtType = event && 'eventType' in event ? event.eventType : 'sync.required';
+    const seenCollections = new Set<string>();
+    const schedule = (event?: Event | { eventType: string; eventId?: string; payload?: Record<string, unknown> }) => {
+      const change = event && 'eventType' in event ? event : undefined;
+      if (change?.eventType === 'collection.changed' && change.eventId) {
+        // The SSE message can arrive before or after the HTTP acknowledgement.
+        if (seenCollections.has(change.eventId)) return;
+        seenCollections.add(change.eventId);
+        if (seenCollections.size > 512) seenCollections.delete(seenCollections.values().next().value!);
+      }
+      // History deletion is published by the collection manager, with no position to merge.
+      const evtType = change?.eventType === 'collection.changed' && change.payload?.operation === '/api/v1/history'
+        ? 'chapter.progressed' : change?.eventType ?? 'sync.required';
       if (evtType === 'download.telemetry') return;
+      progressIndex.shareRead(undefined);
       changedTypes.add(evtType);
       generation++;
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
+        timer = undefined;
         const eventTypes = [...changedTypes];
         changedTypes.clear();
-        window.dispatchEvent(new CustomEvent('hp:server-update', { detail: { eventTypes } }));
-        void refresh();
+        window.dispatchEvent(new CustomEvent('hp:server-update', {
+          detail: {eventTypes: eventTypes.map(type => type === 'settings.changed' ? 'account.updated' : type)},
+        }));
+        void refresh(eventTypes);
       }, 140);
     };
 
@@ -689,7 +734,8 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     window.addEventListener('hp:invalidate', invalidateBrowse);
 
     const committed = (event: Event) => {
-      const detail = (event as CustomEvent<{ path?: string; keys?: unknown }>).detail;
+      const detail = (event as CustomEvent<{ path?: string; keys?: unknown; event?: DomainEvent }>).detail;
+      if (detail?.event && progressIndex.accept(detail.event)) return;
       const visualSettings = ['theme', 'seedColor', 'language', 'desktopScale'];
       if (
         detail?.path === '/api/v1/settings' &&
@@ -699,7 +745,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
       ) {
         return;
       }
-      schedule();
+      schedule(detail?.event ?? event);
     };
 
     window.addEventListener('hp:committed', committed);
@@ -708,6 +754,12 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     const stop = subscribeEvents((event) => {
       // 手动验证由原页面重读失败的那一项，保留各页已有的列表、分页和其他站点结果。
       if (event.eventType === 'account.updated' && event.payload?.operation === 'sources.verify-browser') return;
+      if (progressIndex.accept(event)) return;
+      if (event.eventType === 'download.statusChanged' && typeof event.payload?.completedCount === 'number' &&
+          !event.payload.status && typeof event.payload.taskId === 'string') {
+        window.dispatchEvent(new CustomEvent('hp:download-telemetry', {detail: event.payload}));
+        return;
+      }
       handleBrowseSessionEvent(event);
       if (
         event.eventType === 'subscription.updated' &&
@@ -718,7 +770,9 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
       ) {
         setNotice(t('订阅有新内容'));
       }
-      schedule(event);
+      if (event.eventType === 'collection.changed' && event.payload?.migration) schedule();
+      else if (event.eventType === 'account.updated' && Array.isArray(event.payload?.keys)) schedule({eventType:'settings.changed'});
+      else schedule(event);
     });
 
     return () => {
@@ -755,21 +809,80 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
     }
   }, [location]);
 
+  // Keep the full private search in React only. Back/forward and reload open a blank search.
+  const privateSearch = shared.incognito === true || preferences.settings.incognito === true;
+  useLayoutEffect(() => {
+    if (!privateSearch) return;
+    const state = window.history.state ?? {};
+    const params = new URLSearchParams(window.location.search);
+    if (window.location.pathname === '/search' && window.location.search &&
+        (params.get('mode') !== 'reverse' || params.has('q'))) {
+      window.history.replaceState({}, '', '/search');
+      setLocation('/search');
+    } else if (typeof state.hpFrom === 'string' && state.hpFrom.startsWith('/search?')) {
+      window.history.replaceState({...state, hpFrom:'/search'}, '');
+    }
+  }, [privateSearch, location]);
+  useEffect(() => {
+    const clear = () => {
+      if (privateSearch && window.location.pathname === '/search') setLocation('/search');
+    };
+    window.addEventListener('pagehide',clear);
+    window.addEventListener('hp:app-locked',clear);
+    return () => {
+      window.removeEventListener('pagehide',clear);
+      window.removeEventListener('hp:app-locked',clear);
+    };
+  }, [privateSearch]);
   const navigate = useCallback((to: string, replace = false) => {
-    if (to === currentRoute()) return;
+    const internal = to;
+    const query = privateSearch && to.startsWith('/search?') ? new URLSearchParams(to.slice(8)) : null;
+    const search = query && (query.get('mode') !== 'reverse' || query.has('q'));
+    if (to === currentRoute() && !(privateSearch && to === '/search')) return;
+    if (search) to = '/search';
     if (!window.dispatchEvent(new CustomEvent('hp:before-navigate', { cancelable: true }))) return;
     if (consumeBackDismissForNavigation(replace)) {
       // 弹层已经占了一次历史记录。进入目标后，后退应直接抵达打开弹层的页面。
       window.history.replaceState({ hpFrom: currentRoute() }, '', to);
     } else if (replace) {
-      window.history.replaceState({}, '', to);
+      const previous = window.history.state?.hpFrom;
+      const samePath = to.split(/[?#]/, 1)[0] === window.location.pathname;
+      window.history.replaceState(samePath && previous ? { hpFrom: previous } : {}, '', to);
     } else {
       recordInternalPush();
       window.history.pushState({ hpFrom: currentRoute() }, '', to);
     }
-    setLocation(to);
+    setLocation(internal);
     setMobileOpen(false);
-  }, []);
+  }, [privateSearch]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      const target = event.target as HTMLElement | null;
+      const editable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target?.isContentEditable === true;
+      const isCtrlK = (event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'k';
+      const isSlash = event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey && !editable;
+      if (!isCtrlK && !isSlash) return;
+      if (isConsuming) return;
+      event.preventDefault();
+      const input = document.querySelector<HTMLInputElement>(
+        '#page-content input[type="search"], #page-content .search-box input',
+      );
+      if (input && input.offsetParent !== null) {
+        input.focus();
+        input.select();
+      } else {
+        navigate('/search');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isConsuming, navigate]);
 
   const active = window.location.pathname.startsWith('/offline/')
     ? '/downloads'
@@ -787,11 +900,16 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
         <SourceCatalog.Provider value={sourceNameState}>
           <SourceNames.Provider value={sourceNames}>
             <CategoryCatalog.Provider value={categoryCatalog}>
+            <CollectionCatalog.Provider value={collection}>
             <div
               data-navigation-collapsed={sidebarCollapsed}
               data-browse={browsePage}
               className={'app-shell' + (rootNavigation ? ' has-root-navigation' : '') + (isConsuming ? ' is-consuming' : '')}
             >
+              {mobileOpen && <div className="nav-scrim" aria-hidden="true" onClick={() => {
+                setMobileOpen(false);
+                document.getElementById('navigation-toggle')?.focus();
+              }} />}
               <aside
                 onBlur={(event) => {
                   if (mobileOpen && event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) {
@@ -804,13 +922,13 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
               >
                 {mobileOpen ? (
                   <button
-                    className="chip nav-close"
+                    className="chip nav-close" aria-label={t('关闭导航')}
                     onClick={() => {
                       setMobileOpen(false);
                       document.getElementById('navigation-toggle')?.focus();
                     }}
                   >
-                    {t('关闭导航')}
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
                   </button>
                 ) : null}
                 <a className="brand" href="/discover" onClick={(event) => navigateClick(event, navigate, '/discover')}>
@@ -819,7 +937,6 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
                   </span>
                   <span className="brand-copy">
                     <strong>HentaiPark</strong>
-                    <small>{t('内容管理工作台')}</small>
                   </span>
                 </a>
                 <nav>
@@ -893,17 +1010,19 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
                       <path d="M4 6h16M4 12h16M4 18h16" />
                     </svg>
                   </button>
-                  <LocationTrail location={location} navigate={navigate} />
+                  <LocationTrail location={location} navigate={navigate} incognito={shared.incognito} />
                   <div className="top-actions">
-                    <a
-                      className="workspace-search"
-                      href="/search"
-                      onClick={(event) => navigateClick(event, navigate, '/search')}
-                      aria-label={t('全局搜索')}
-                    >
-                      <NavigationIcon name="/search" />
-                      <span>{t('搜索')}</span>
-                    </a>
+                    {active !== '/discover' && active !== '/search' ? (
+                      <a
+                        className="workspace-search"
+                        href="/search"
+                        onClick={(event) => navigateClick(event, navigate, '/search')}
+                        aria-label={t('全局搜索')}
+                      >
+                        <NavigationIcon name="/search" />
+                        <span>{t('搜索')}</span>
+                      </a>
+                    ) : null}
                     <GlobalStatus syncError={syncError} navigate={navigate} />
                     <a
                       className="chip top-preference"
@@ -934,9 +1053,9 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
                   <a className="skip-link" href="#page-content">
                     {t('跳到页面内容')}
                   </a>
-                  {syncError ? (
+                  {syncError || collection.error ? (
                     <StatusMessage tone="danger" title={t('状态同步失败')}>
-                      {syncError}
+                      {syncError || errorMessage(collection.error)}
                       <button className="chip" onClick={() => window.dispatchEvent(new Event('hp:invalidate'))}>
                         {t('重试同步')}
                       </button>
@@ -956,6 +1075,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
                     <DesktopBack location={location} navigate={navigate} />
                     <RouterSwitch location={location} navigate={navigate} incognito={shared.incognito} />
                     <DesktopScrollTop location={location} />
+                    <BrowserProgress />
                   </div>
                 </main>
               </div>
@@ -967,6 +1087,7 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
                 />
               ) : null}
             </div>
+            </CollectionCatalog.Provider>
             </CategoryCatalog.Provider>
           </SourceNames.Provider>
         </SourceCatalog.Provider>
@@ -975,7 +1096,15 @@ function App({ mode: _mode }: { mode: Session['mode'] }) {
   );
 }
 
-function LocationTrail({ location, navigate }: { location: string; navigate: (url: string) => void }) {
+function LocationTrail({
+  location,
+  navigate,
+  incognito,
+}: {
+  location: string;
+  navigate: (url: string) => void;
+  incognito?: boolean;
+}) {
   const path = location.split('?')[0]!.split('#')[0]!;
   const parts = path.split('/');
   const nested = ['source', 'work', 'read', 'watch', 'channel', 'post', 'album'].includes(parts[1] ?? '');
@@ -1008,9 +1137,15 @@ function LocationTrail({ location, navigate }: { location: string; navigate: (ur
         'reverse-search': '图片反搜',
         logs: '诊断日志',
         licenses: '开源许可',
+        'game-download': '下载',
+        'open-comment': '打开原站',
       } as Record<string, string>
     )[parts[1] ?? ''] ??
-    '页面';
+    '页面不存在';
+  const currentTitle = t(path === '/' ? '发现' : label);
+  useEffect(() => {
+    document.title = incognito ? 'HentaiPark' : `${currentTitle} · HentaiPark`;
+  }, [currentTitle, incognito]);
   const link = (href: string, text: string) => (
     <a href={href} onClick={(event) => navigateClick(event, navigate, href)}>
       {t(text)}
@@ -1205,11 +1340,11 @@ function RouterSwitch({
         </KeepAliveView>
       ) : null}
       {mountedRoots.settings ? (
-        <KeepAliveView active={isSettingsRoot} storageKey="/settings" incognito={incognito}>
+        <SettingsRoot active={isSettingsRoot} section={params.get('section')} incognito={incognito}>
           <Suspense fallback={<PageLoading />}>
             <SettingsPage navigate={navigate} />
           </Suspense>
-        </KeepAliveView>
+        </SettingsRoot>
       ) : null}
 
       {!isAnyRoot ? (
@@ -1227,9 +1362,11 @@ function RouterSwitch({
           ) : path === '/rankings' ? (
             <RankingsPage search={search ?? ''} navigate={navigate} />
           ) : path === '/reverse-search' || (path === '/search' && params.get('mode') === 'reverse') ? (
-            <ReverseSearch navigate={navigate} />
+            <ReverseSearch standalone navigate={navigate} />
           ) : path === '/search' ? (
             <SearchPage
+              key={incognito ? location : 'search'}
+              search={search ?? ''}
               selection={JSON.stringify({
                 sources: params.getAll('sources'),
                 mediaKind: params.get('mediaKind') ?? undefined,
@@ -1242,15 +1379,6 @@ function RouterSwitch({
               initialSource={params.get('source') ?? ''}
               initialCursor={params.get('cursor') ?? ''}
               initialLimit={Number(params.get('limit') ?? '24')}
-              initialView={
-                params.get('view') === 'grouped'
-                  ? 'grouped'
-                  : params.get('view') === 'grid'
-                    ? 'grid'
-                    : params.get('view') === 'list'
-                      ? 'list'
-                      : 'grouped'
-              }
               navigate={navigate}
             />
           ) : path.startsWith('/album/') ? (
@@ -1303,12 +1431,11 @@ function RouterSwitch({
           ) : path === '/licenses' ? (
             <LicensesPage navigate={navigate} />
           ) : (
-            <>
-              <PageHeader title={'404 · ' + t('页面不存在')} description={t('请检查链接，或返回发现继续浏览。')} />
-              <a href="/discover" onClick={(event) => navigateClick(event, navigate, '/discover')}>
+            <RecoveryPage title={'404 · ' + t('页面不存在')} detail={t('请检查链接，或返回发现继续浏览。')}>
+              <a className="primary-link" href="/discover" onClick={(event) => navigateClick(event, navigate, '/discover')}>
                 {t('返回发现')}
               </a>
-            </>
+            </RecoveryPage>
           )}
         </Suspense>
       ) : null}

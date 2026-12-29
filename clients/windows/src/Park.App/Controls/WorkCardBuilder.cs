@@ -32,6 +32,12 @@ public static class WorkCardBuilder
     private static readonly SolidColorBrush PillTextBrush = new(Windows.UI.Color.FromArgb(255, 245, 243, 239));
     private static readonly SolidColorBrush ProgressTrackBrush = new(Windows.UI.Color.FromArgb(150, 0, 0, 0));
 
+    private static string SourceLabel(string key, SourceManifest? manifest) => key switch
+    {
+        "local" => L.Tr("本地导入"),
+        "tavern-session" => L.Tr("酒馆") + " · " + L.Tr("会话"),
+        _ => manifest?.Name ?? key,
+    };
     // UTF-8 FNV-1a keeps the same artwork across devices and translated titles.
     private static BitmapImage BookPaper(WorkItem item)
     {
@@ -292,7 +298,7 @@ public static class WorkCardBuilder
                         TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis });
                 else metaParts.Add(authors);
             }
-            if (showSource) metaParts.Add(srcManifest?.Name ?? item.Source);
+            if (showSource) metaParts.Add(SourceLabel(item.Source, srcManifest));
             if (!string.IsNullOrEmpty(shelfStatus)) metaParts.Add(shelfStatus);
             if (item.Pages is > 0) metaParts.Add(L.Tr("{count} 页", new Dictionary<string, object?> { ["count"] = item.Pages }));
             if (!showDurationOnCover && !string.IsNullOrEmpty(item.Duration)) metaParts.Add(item.Duration);
@@ -318,7 +324,7 @@ public static class WorkCardBuilder
         if (title is not null)
         {
             // Translation binds to the unmodified site value. Only the displayed line break is local.
-            bindTitle?.Invoke(button, title);
+            if (item.Source is not ("local" or "tavern-session") && item.MediaKind != "bundle") bindTitle?.Invoke(button, title);
             if (book)
             {
                 void FormatTitle()
@@ -338,7 +344,8 @@ public static class WorkCardBuilder
         WorkNavigationCallbacks callbacks,
         bool showSource = true,
         string? shelfStatus = null,
-        double? progressRatio = null)
+        double? progressRatio = null,
+        Action<Button, TextBlock>? bindTitle = null)
     {
         var c = ParkTheme.Current;
         var srcManifest = AppHost.Instance.Sources.GetSource(item.Source)?.Manifest;
@@ -418,7 +425,7 @@ public static class WorkCardBuilder
         }
 
         var info = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
-        info.Children.Add(new TextBlock
+        var title = new TextBlock
         {
             Text = item.Title,
             FontFamily = item.MediaKind is "article" or "novel" ? ParkTheme.SerifFont : ParkTheme.SansFont,
@@ -428,7 +435,8 @@ public static class WorkCardBuilder
             MaxLines = 2,
             TextTrimming = TextTrimming.CharacterEllipsis,
             TextWrapping = TextWrapping.Wrap,
-        });
+        };
+        info.Children.Add(title);
 
         if (!string.IsNullOrEmpty(item.Subtitle))
         {
@@ -445,10 +453,14 @@ public static class WorkCardBuilder
         }
 
         var meta = new List<string>();
-        if (showSource) meta.Add(srcManifest?.Name ?? item.Source);
+        if (showSource) meta.Add(SourceLabel(item.Source, srcManifest));
         if (!string.IsNullOrEmpty(shelfStatus)) meta.Add(shelfStatus);
         if (!string.IsNullOrEmpty(item.Language)) meta.Add(item.Language);
-        if (item.Authors.Count > 0) meta.Add(string.Join(", ", item.Authors));
+        // A source may already list the authors in its subtitle, separated by slashes.
+        var credits = (item.Subtitle ?? "").Split(['/', '、', ',', '，', '·'],
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var additionalAuthors = item.Authors.Except(credits, StringComparer.Ordinal).ToArray();
+        if (additionalAuthors.Length > 0) meta.Add(string.Join(", ", additionalAuthors));
         if (item.Pages is > 0) meta.Add(L.Tr("{count} 页", new Dictionary<string, object?> { ["count"] = item.Pages }));
         if (!string.IsNullOrEmpty(item.Duration)) meta.Add(item.Duration);
         if (item.Rating is > 0) meta.Add(L.Tr("评分 {rating}", new Dictionary<string, object?> { ["rating"] = $"{item.Rating:F1}" }));
@@ -471,7 +483,9 @@ public static class WorkCardBuilder
         Grid.SetColumn(info, textCol);
         grid.Children.Add(info);
 
-        return WorkButton(item, callbacks, grid, card: false);
+        var button = WorkButton(item, callbacks, grid, card: false);
+        if (item.Source is not ("local" or "tavern-session") && item.MediaKind != "bundle") bindTitle?.Invoke(button, title);
+        return button;
     }
 
     private static Button WorkButton(
@@ -586,7 +600,7 @@ public static class WorkCardBuilder
         bool isFavorite = false;
         var favItem = new MenuFlyoutItem
         {
-            Text = L.Tr("收藏"),
+            Text = L.Tr("加入本地收藏"),
             Icon = new FontIcon { Glyph = "\uE734" },
         };
         favItem.Click += async (_, _) =>
@@ -601,7 +615,7 @@ public static class WorkCardBuilder
                 if (nowFav == target)
                 {
                     MainWindow.OwnerOf(anchor)?.ShowToast(
-                        L.Tr(nowFav ? "已收藏" : "已取消收藏"),
+                        L.Tr(nowFav ? "已在本地收藏" : "已取消本地收藏"),
                         L.Tr("撤销"),
                         () => _ = AppHost.Instance.Library.SetFavoriteAsync(item, !nowFav));
                 }
@@ -643,7 +657,7 @@ public static class WorkCardBuilder
                 var current = await AppHost.Instance.Library.IsFavoriteAsync(item.Source, item.Id);
                 if (opening != revision) return;
                 isFavorite = current;
-                favItem.Text = L.Tr(current ? "取消收藏" : "收藏");
+                favItem.Text = L.Tr(current ? "取消本地收藏" : "加入本地收藏");
                 categories.Visibility = current ? Visibility.Visible : Visibility.Collapsed;
                 favItem.IsEnabled = true;
             }
@@ -679,13 +693,19 @@ public static class WorkCardBuilder
                         if (await prompt.ShowAsync() != ContentDialogResult.Primary) return;
                         selected = (string)picker.SelectedItem;
                     }
-                    await AppSettings.Instance.BlockIdentityAsync(item, selected);
-                    var identityKey = author ? item.Source + ":" + selected!.ToLowerInvariant() : item.Uid;
+                    var change = await AppSettings.Instance.BlockIdentityAsync(item, selected);
+                    var owner = MainWindow.OwnerOf(anchor);
                     var toastMsg = $"{L.Tr(author ? "已屏蔽作者" : "已屏蔽作品")} · {selected ?? item.Title}";
-                    MainWindow.OwnerOf(anchor)?.ShowToast(
-                        toastMsg,
-                        L.Tr("撤销"),
-                        () => _ = AppSettings.Instance.UnblockIdentityAsync(author, identityKey));
+                    if (change == null) owner?.ShowToast(toastMsg);
+                    else owner?.ShowToast(toastMsg, L.Tr("撤销"), async () =>
+                    {
+                        try
+                        {
+                            if (!await AppSettings.Instance.UndoBlockAsync(change))
+                                owner?.ShowToast(L.Tr("内容已更改，无法撤销"), severity: InfoBarSeverity.Warning);
+                        }
+                        catch { owner?.ShowToast(L.Tr("操作失败，请重试"), severity: InfoBarSeverity.Error); }
+                    });
                 }
                 catch
                 {

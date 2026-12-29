@@ -11,7 +11,9 @@ import { CoverImage } from '../cover-image.js';
 import { t } from '../i18n.js';
 import { ImageReaderLayout } from '../image-reader-layout.js';
 import { cropComicMargins, restoreImage } from '../image-transform.js';
-import { SelectedTextTranslation, TranslateText } from '../language-tools.js';
+import { DiscoveryTitle } from '../discovery-translation.js';
+import { SelectedTextTranslation, TranslateText, TranslatedTag } from '../language-tools.js';
+import { TimedMessages } from '../timed-messages.js';
 import { LiveChat } from '../live-chat.js';
 import { loadHls, playerModuleError } from '../load-hls.js';
 import { useMediaGrant } from '../media-grant.js';
@@ -22,6 +24,8 @@ import { StateView, errorMessage, useAsync } from '../page-ui.js';
 import { usePreferences } from '../preferences.js';
 import { ReadingChrome } from '../reading-chrome.js';
 import { RecordingControls } from '../recording-controls.js';
+import { FavoriteButton } from '../shared/favorite-button.js';
+import { MediaDownloadButton } from '../shared/media-download-button.js';
 import { MediaLightboxModal, type LightboxMediaItem } from '../shared/media-lightbox.js';
 import { ControlledWebPlayer } from '../web-player.js';
 
@@ -437,7 +441,7 @@ function ArticleContent({
 
   return (
     <article className="article-reader" aria-label={t('文章正文')}>
-      <h1>{reader.workTitle}</h1>
+      <h1>{visible && reader.workTitle ? <DiscoveryTitle source={reader.source} text={reader.workTitle} /> : reader.workTitle}</h1>
       {blocks.map((block, index) => (
         <div
           key={index}
@@ -448,7 +452,7 @@ function ArticleContent({
           }}
         >
           {block.type === 'text' ? (
-            <p className="article-text">{block.text}</p>
+            <p className="article-text">{visible && block.text ? <DiscoveryTitle source={reader.source} text={block.text} /> : block.text}</p>
           ) : block.type === 'image' ? (
             <button
               className="article-media-open"
@@ -505,7 +509,7 @@ function ArticleContent({
           const href = '/source/' + encodeURIComponent(reader.source) + '?link=' + encodeURIComponent(tag.url);
           return (
             <a className="chip" key={tag.url} href={href} onClick={(event) => navigateClick(event, navigate, href)}>
-              {tag.name}
+              {visible ? <TranslatedTag source={reader.source} label={tag.name} /> : tag.name}
             </a>
           );
         })}
@@ -530,6 +534,7 @@ export function ReaderContent({
   playbackOptions,
   episodes,
   navigate,
+  embedded = false,
   token,
   mediaError,
   initialPage,
@@ -546,6 +551,7 @@ export function ReaderContent({
   playbackOptions?: ReactNode;
   episodes?: ReactNode;
   navigate?:(to:string)=>void;
+  embedded?: boolean;
   token?: string;
   mediaError?: string;
   initialPage: number;
@@ -560,6 +566,7 @@ export function ReaderContent({
   const pages = reader.pages ?? [];
   const [rate, setRate] = useState(1);
   const mediaRef = useRef<HTMLMediaElement | null>(null);
+  const [timed,setTimed] = useState(false);
 
   useEffect(() => {
     const preferred = reader.category === 'live' ? 1 : Number(prefs.settings.playbackRate);
@@ -584,8 +591,10 @@ export function ReaderContent({
         : Promise.resolve(undefined),
     [mediaKind, reader.source, reader.workId],
   );
-  const audio = mediaKind === 'voice';
-  const playback = audio || mediaKind === 'video';
+  const voice = mediaKind === 'voice';
+  const audio = voice && reader.nodeType !== 'video';
+  const [tracks, setTracks] = useState<{ previous?: string; next?: string }>({});
+  const playback = mediaKind === 'voice' || mediaKind === 'video';
   const [controlError, setControlError] = useState('');
   const canFullscreen = document.fullscreenEnabled !== false && typeof document.documentElement.requestFullscreen === 'function';
   const displayControl = (name: string, action: () => Promise<unknown>) => {
@@ -624,7 +633,7 @@ export function ReaderContent({
   const subtitleFailure = useCallback((message: string) => setSubtitleErrors((value) => [...new Set([...value, message])]), []);
 
   useEffect(() => {
-    if (!audio) return;
+    if (!voice) return;
     const media = mediaRef.current;
     if (!media) return;
     const observed = new Set<TextTrack>();
@@ -640,7 +649,10 @@ export function ReaderContent({
         .map((item) => ('text' in item ? String((item as VTTCue).text) : ''))
         .join('\n');
       setCueText(activeText);
-      const activeIdx = all.findIndex((c) => media.currentTime >= c.startTime && media.currentTime <= c.endTime);
+      // An overlapping previous line may still be visible when the next one starts.
+      let activeIdx = all.length - 1;
+      while (activeIdx >= 0 && !(media.currentTime >= all[activeIdx]!.startTime &&
+        media.currentTime < all[activeIdx]!.endTime)) --activeIdx;
       setActiveCueIdx(activeIdx);
     };
     const configure = () => {
@@ -665,7 +677,7 @@ export function ReaderContent({
       media.removeEventListener('loadeddata', configure);
       observed.forEach((track) => track.removeEventListener('cuechange', syncCues));
     };
-  }, [audio, token, subtitleIndex, subtitleAttempt]);
+  }, [voice, token, subtitleIndex, subtitleAttempt]);
 
   const subtitleTracks = (reader.subtitles ?? []).map((track, index) => (
     <AuthorizedTrack
@@ -773,6 +785,11 @@ export function ReaderContent({
         <MediaSurface
           live={reader.category === 'live'}
           audio={audio}
+          adjacent={tracks}
+          directory={audio && navigate && !embedded && reader.category !== 'live' ? (
+            <ReaderNavigation source={reader.source} workId={reader.workId} chapterId={reader.chapterId}
+              voice directoryOnly onAdjacent={setTracks} />
+          ) : undefined}
           title={reader.workTitle || reader.title}
           subtitle={reader.title}
           artwork={
@@ -783,6 +800,8 @@ export function ReaderContent({
           settings={
             <>
               <div className="reader-controls">
+                {!audio && reader.category !== 'live' && reader.danmakuAvailable && token &&
+                  <button className="chip" aria-pressed={timed} onClick={() => setTimed(!timed)}>{t('弹幕')}</button>}
                 {reader.category !== 'live' && <label>
                   {t('播放速度')}
                   <select
@@ -825,7 +844,7 @@ export function ReaderContent({
         >
           {mediaError ? (
             <StatusMessage tone="danger" title={t('媒体加载失败')}>
-              {mediaError}
+              {mediaError !== t('媒体加载失败，请重试播放。') && mediaError}
               <button className="chip" onClick={mediaError === playerModuleError() ? () => window.location.reload() : onRetry}>
                 {mediaError === playerModuleError() ? t('刷新页面') : t('重试播放')}
               </button>
@@ -836,9 +855,12 @@ export function ReaderContent({
                 {subtitleTracks}
               </audio>
             ) : (
+              <>
               <video ref={attachMedia} controls preload="metadata" playsInline aria-label={t('作品视频播放器')} onError={onMediaError}>
                 {subtitleTracks}
               </video>
+              {timed && reader.danmakuAvailable && <TimedMessages reader={reader} media={mediaRef} />}
+              </>
             )
           ) : (
             <StatusMessage title={t('正在加载播放内容')}>{t('正在准备播放，请稍候。')}</StatusMessage>
@@ -846,10 +868,9 @@ export function ReaderContent({
         </MediaSurface>
 
         <div className="media-caption" hidden={audio}>
-          <h1>{reader.workTitle || (audio ? t('音声播放器') : t('视频播放器'))}</h1>
+          <h1>{reader.workTitle ? <DiscoveryTitle source={reader.source} text={reader.workTitle} /> : (audio ? t('音声播放器') : t('视频播放器'))}</h1>
           {reader.title && reader.title.trim() !== reader.workTitle?.trim() ? <p>{reader.title}</p> : null}
         </div>
-
         {subtitleErrors.length ? (
           <StatusMessage tone="warning" title={t('部分字幕不可用')}>
             {subtitleErrors.join('；')}
@@ -865,8 +886,8 @@ export function ReaderContent({
           </StatusMessage>
         ) : null}
 
-        {audio && navigate && <VoiceTimeline reader={reader} media={mediaRef} navigate={navigate} cues={cueList} token={token}/>}
-        {audio && reader.subtitles?.length ? (
+        {voice && navigate && <VoiceTimeline reader={reader} media={mediaRef} navigate={navigate} cues={cueList} token={token}/>}
+        {voice && reader.subtitles?.length ? (
           <section className="audio-subtitles" aria-label={t('音声字幕')}>
             <div className="action-row" style={{ marginBottom: 8 }}>
               <label>
@@ -896,6 +917,7 @@ export function ReaderContent({
                     <button
                       key={i}
                       type="button"
+                      aria-current={i === activeCueIdx ? 'true' : undefined}
                       className={`voice-cue-row ${i === activeCueIdx ? 'active' : ''}`}
                       onClick={() => {
                         if (mediaRef.current) {
@@ -904,7 +926,7 @@ export function ReaderContent({
                         }
                       }}
                     >
-                      <small style={{ fontVariantNumeric: 'tabular-nums', opacity: 0.7 }}>
+                      <small style={{ fontVariantNumeric: 'tabular-nums' }}>
                         {Math.floor(cue.startTime / 60)}:{String(Math.floor(cue.startTime % 60)).padStart(2, '0')}
                       </small>
                       <span>{cue.text}</span>
@@ -1131,10 +1153,14 @@ export function ReaderPage({
     const restore = () => {
       const jump=state.data?.mediaKind==='voice'?consumeJump(source,workId,chapterId):undefined;
       if(jump!==undefined){
-        media.currentTime=jump;
-        resumePaused.current=false;
+        media.currentTime = jump.position;
+        resumePaused.current = jump.paused;
+        if (jump.paused) media.pause();
       } else if (typeof position === 'number' && Number.isFinite(position) && position > 0 && media.currentTime === 0) {
-        media.currentTime = Math.min(position, Number.isFinite(media.duration) ? media.duration : position);
+        // Returning to an already finished clip must not immediately fire ended and skip it.
+        if (!embedded || position < media.duration - 0.25) {
+          media.currentTime = Math.min(position, Number.isFinite(media.duration) ? media.duration : position);
+        }
       }
       if (resumePaused.current === false) {
         void media
@@ -1146,7 +1172,7 @@ export function ReaderPage({
     if (media.readyState >= 1) restore();
     else media.addEventListener('loadedmetadata', restore, { once: true });
     return () => media.removeEventListener('loadedmetadata', restore);
-  }, [media, state.data?.videoPosition, state.data?.category, token]);
+  }, [embedded, media, state.data?.videoPosition, state.data?.category, token]);
 
   const preservePosition = useCallback(() => {
     if (media) {
@@ -1216,6 +1242,8 @@ export function ReaderPage({
   }, [reader?.webPlayer?.playerId, shared.incognito, reader?.category, progressKey, recordVisit, active]);
 
   const workHref = '/work/' + [source, workId].map(encodeURIComponent).join('/');
+  const mediaPage = Boolean(reader && !reader.webPlayer && !reader.offlineContent && !reader.blocks &&
+    (reader.mediaKind === 'voice' || reader.mediaKind === 'video'));
   const offlineTask = reader?.offlineTaskId ?? reader?.partialOfflineTaskId;
   const offlineHref = offlineTask
     ? '/offline/' + encodeURIComponent(offlineTask) + (reader?.offlineTaskId ? '' : '?incomplete=1')
@@ -1226,9 +1254,30 @@ export function ReaderPage({
       {!embedded ? (
         <div className="reader-top">
           <a className="navigation-link" href={workHref} onClick={(event) => navigateClick(event, navigate, workHref)}>
-            {t('作品详情')}
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M20 12H4m7-7-7 7 7 7" />
+            </svg>
+            <span>{t('作品详情')}</span>
           </a>
-          <div className="action-row" style={{ margin: 0 }}>
+          <div className={mediaPage || reader?.mediaKind === 'article' ? 'action-row media-work-actions' : 'action-row'}>
+            {reader && (reader.mediaKind === 'article' || reader.blocks || reader.offlineContent?.blocks || (mediaPage && reader.category !== 'live')) ? (
+              <>
+                <FavoriteButton
+                  key={progressKey}
+                  work={{ source, workId, title: reader.workTitle || reader.title || workId }}
+                  navigate={navigate}
+                  className="chip"
+                />
+                <MediaDownloadButton
+                  source={source}
+                  workId={workId}
+                  chapterId={chapterId}
+                  mediaKind={mediaPage && reader.mediaKind === 'voice' ? 'voice' : mediaPage ? 'video' : 'article'}
+                  navigate={navigate}
+                />
+              </>
+            ) : null}
             {reader?.offlineContent ? (
               <span className="chip">{t('本地离线')}</span>
             ) : offlineHref ? (
@@ -1240,7 +1289,7 @@ export function ReaderPage({
                 {reader?.offlineTaskId ? t('使用离线文件打开') : t('边下边读（离线缓存）')}
               </a>
             ) : null}
-            <span>{shared.incognito ? t('无痕浏览，不保存进度') : ''}</span>
+            {shared.incognito && <span>{t('无痕浏览，不保存进度')}</span>}
           </div>
         </div>
       ) : null}
@@ -1284,7 +1333,7 @@ export function ReaderPage({
       ) : null}
 
       <StateView loading={state.loading} error={state.error} empty={false}>
-        {reader && !reader.webPlayer && !['video', 'voice'].includes(reader.mediaKind) && !embedded ? (
+        {reader && !reader.webPlayer && !['video', 'voice', 'article'].includes(reader.mediaKind) && !(reader.blocks || reader.offlineContent?.blocks) && !embedded ? (
           <ReaderNavigation source={source} workId={workId} chapterId={chapterId}
             onAdjacent={reader.mediaKind==='novel' ? setAdjacent : undefined} />
         ) : null}
@@ -1310,6 +1359,7 @@ export function ReaderPage({
           ) : reader ? (
             <ReaderContent
               navigate={navigate}
+              embedded={embedded}
               key={chapterIdentityKey({ source, workId, chapterId })}
               reader={reader}
               mediaKind={reader.mediaKind}
@@ -1353,16 +1403,20 @@ export function ReaderPage({
               }}
               chapterFooter={
                 !embedded && reader.mediaKind === 'comic' ? (
-                  <ReaderNavigation source={source} workId={workId} chapterId={chapterId} />
+                  <div className="chapter-footer">
+                    <ReaderNavigation source={source} workId={workId} chapterId={chapterId} />
+                  </div>
                 ) : undefined
               }
             />
           ) : null}
         </section>
-        {reader && reader.category !== 'live' && !embedded && (reader.mediaKind === 'voice' ||
+        {reader && reader.category !== 'live' && !embedded && ((reader.mediaKind === 'voice' && (!mediaPage || reader.nodeType === 'video')) ||
           (reader.mediaKind === 'video' && (reader.webPlayer || reader.offlineContent || mediaError || !reader.mediaAuthorization)) ||
           (reader.offlineContent && reader.mediaKind === 'comic')) ? (
-          <ReaderNavigation source={source} workId={workId} chapterId={chapterId} video={reader.mediaKind === 'video'} voice={reader.mediaKind === 'voice'} />
+          <div className="chapter-footer">
+            <ReaderNavigation source={source} workId={workId} chapterId={chapterId} video={reader.mediaKind === 'video'} voice={reader.mediaKind === 'voice'} />
+          </div>
         ) : null}
         {reader?.category === 'live' ? (
           <div className="live-tools">

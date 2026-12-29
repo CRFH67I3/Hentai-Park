@@ -1,9 +1,10 @@
 import { memo, useContext, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { AdaptiveSheet } from '@hentai-park/design-system';
 import { workIdentityKey } from '@hentai-park/domain-model';
+import { useProgress } from '../progress-index.js';
 import type { ApiWork } from '../api.js';
 import { CategoryCatalog, SourceNames, hrefFor, navigateClick } from '../app/app-context.js';
-import { MediaPlaceholderIcon, computeBatchAspect, mediaLabels, workCoverAspect } from '../browse-ui.js';
+import { NavigationIcon, MediaPlaceholderIcon, computeBatchAspect, mediaLabels, workCoverAspect } from '../browse-ui.js';
 import { FavoriteButton } from './favorite-button.js';
 import { CategoryEditor } from '../collection-controls.js';
 import { CoverImage } from '../cover-image.js';
@@ -12,7 +13,7 @@ import { TranslatedTag } from '../language-tools.js';
 import { useBackDismissable, useSharedSelector } from '../native.js';
 import { PreferenceSettingsContext } from '../preferences.js';
 import { BookJacket, workAuthors } from './book-jacket.js';
-import { DiscoveryTitle } from '../discovery-translation.js';
+import { DiscoveryTitle, isRemoteSource } from '../discovery-translation.js';
 import { HistoryCardActions } from './history-card-actions.js';
 
 function formatCompactMeta(work: ApiWork): string {
@@ -42,7 +43,7 @@ export const WorkCard = memo(function WorkCard({
   navigate: (to: string) => void;
   manageCollections?: boolean;
   cacheScope?: 'cards' | 'transient';
-  selection?: { selected: boolean; toggle: () => void };
+  selection?: { selected: boolean; toggle: () => void; disabled?: boolean };
   openHref?: string;
   compact?: boolean;
   progressLabel?: string;
@@ -59,9 +60,11 @@ export const WorkCard = memo(function WorkCard({
   const isLive = work.category === 'live';
   const collection = useSharedSelector((s) => s.collections[identity]);
   const incognito = useSharedSelector((s) => s.incognito);
-  const progressState = useSharedSelector((s) => (!isLive && s.incognito !== true ? s.progress[identity] : undefined));
+  const progressState = useProgress(!isLive && incognito !== true ? identity : undefined);
   const categories = collection?.categoryIds ?? [];
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [favoriteSlot, setFavoriteSlot] = useState<HTMLSpanElement | null>(null);
+  const [categoryOpenRequest, setCategoryOpenRequest] = useState(0);
   const menuButton = useRef<HTMLButtonElement>(null);
   const closeMenu = () => {
     setSheetOpen(false);
@@ -71,6 +74,7 @@ export const WorkCard = memo(function WorkCard({
 
   const frameAspect = layout === 'list' ? workCoverAspect(work) : coverAspect ?? workCoverAspect(work);
   const actionHref = openHref ?? href;
+  const remote = isRemoteSource(work.source);
   const blur = useSharedSelector((state) => state.coverBlur);
   const book = layout === 'grid' && work.mediaKind === 'novel' && !work.coverAuthorization && !work.coverBlurred && !blur;
   const audio = layout === 'grid' && work.mediaKind === 'voice' && !work.coverAuthorization;
@@ -114,16 +118,10 @@ export const WorkCard = memo(function WorkCard({
         (audio ? ' audio-summary' : '') +
         (!work.coverAuthorization ? ' without-cover' : '')
       }
-      onContextMenu={(e) => {
-        if (!sheetOpen && !e.shiftKey) {
-          e.preventDefault();
-          setSheetOpen(true);
-        }
-      }}
     >
       {selection ? (
         <label className="work-select">
-          <input type="checkbox" checked={selection.selected} onChange={selection.toggle} />
+          <input type="checkbox" checked={selection.selected} disabled={selection.disabled} onChange={selection.toggle} />
           <span className="sr-only">
             {t('选择作品')} {work.title}
           </span>
@@ -163,7 +161,7 @@ export const WorkCard = memo(function WorkCard({
             <div className="browse-cover-top-badges">
               {isLive ? <span className="browse-badge browse-badge-live">LIVE</span> : null}
               {isFavorite ? (
-                <span className="browse-badge browse-badge-fav" aria-label={t('已收藏')} title={t('已收藏')}>
+                <span className="browse-badge browse-badge-fav" aria-label={t('已在本地收藏')} title={t('已在本地收藏')}>
                   ★
                 </span>
               ) : null}
@@ -207,7 +205,7 @@ export const WorkCard = memo(function WorkCard({
         {!book && (
           <h3 className="browse-card-title">
             <a title={work.title} href={actionHref} onClick={(event) => navigateClick(event, navigate, actionHref)}>
-              <DiscoveryTitle text={work.title} />
+              {remote ? <DiscoveryTitle text={work.title} /> : work.title}
             </a>
           </h3>
         )}
@@ -229,7 +227,7 @@ export const WorkCard = memo(function WorkCard({
         {audio && scrimMeta ? <span className="audio-info">{scrimMeta}</span> : null}
         {book && sourceLabel ? <p className="card-source browse-card-subtitle">{sourceLabel}</p> : null}
         {book && scrimMeta ? <p className="browse-card-subtitle">{scrimMeta}</p> : null}
-        {work.summary?.trim() ? <p className="work-excerpt">{work.summary}</p> : null}
+        {work.summary?.trim() ? <p className="work-excerpt">{remote ? <DiscoveryTitle text={work.summary} /> : work.summary}</p> : null}
         {categories.length ? (
           <div className="collection-tags" role="group" aria-label={t('分类')}>
             {categories.map((category) => (
@@ -244,68 +242,98 @@ export const WorkCard = memo(function WorkCard({
 
       {sheetOpen ? (
         <AdaptiveSheet open={sheetOpen} title={work.title} closeLabel={t('关闭')} onClose={closeMenu}>
-          <p className="muted" style={{ marginTop: 0 }}>
-            {sourceNames[work.source] ?? work.source}
-            {work.workCode ? ' · ' + work.workCode : ''}
-          </p>
-          {work.tags?.length ? (
-            <div className="tag-row" style={{ marginBottom: 16 }}>
-              {work.tags.slice(0, 12).map((tag, index) => (
-                <span className="chip" key={index}>
-                  <TranslatedTag source={tag.source} label={tag.label} namespace={tag.namespace} />
-                </span>
-              ))}
-            </div>
-          ) : null}
-          <div className="action-row">
-            <a
-              className="primary-link"
-              href={href}
-              onClick={(event) => {
-                setSheetOpen(false);
-                navigateClick(event, navigate, href);
-              }}
-            >
-              {t('打开作品')}
-            </a>
-            {!work.capabilities.metadataOnly ? (
-              <FavoriteButton key={identity} work={work} className="secondary-link" navigate={navigate} />
+          <div className="work-menu">
+            <p className="muted">
+              {sourceNames[work.source] ?? work.source}
+              {work.workCode ? ' · ' + work.workCode : ''}
+            </p>
+            {work.tags?.length ? (
+              <div className="work-menu-tags">
+                {work.tags.slice(0, 12).map((tag, index) => (
+                  <span key={index}>
+                    <TranslatedTag source={tag.source} label={tag.label} namespace={tag.namespace} />
+                  </span>
+                ))}
+              </div>
             ) : null}
-            {!work.capabilities.metadataOnly && !compact ? (
+            <div className="work-menu-main">
               <a
-                className="chip"
-                href={href + '#chapter-downloads'}
+                className="primary-link"
+                href={href}
                 onClick={(event) => {
                   setSheetOpen(false);
-                  navigateClick(event, navigate, href + '#chapter-downloads');
+                  navigateClick(event, navigate, href);
                 }}
               >
-                {t('选择章节下载')}
+                {t('打开作品')}
               </a>
-            ) : null}
-            {work.sourceUrl ? (
-              <a className="chip" href={work.sourceUrl} target="_blank" rel="noopener noreferrer">
-                {t('打开原站')}
-              </a>
-            ) : null}
-            {onRemove ? (
-              <button
-                type="button"
-                className="chip danger-action"
-                onClick={() => {
+              {!work.capabilities.metadataOnly ? <span className="favorite-button-slot" ref={setFavoriteSlot} /> : null}
+            </div>
+            <div className="work-menu-links">
+              {!work.capabilities.metadataOnly && !compact ? (
+                <a
+                  className="chip"
+                  href={href + '#chapter-downloads'}
+                  onClick={(event) => {
+                    setSheetOpen(false);
+                    navigateClick(event, navigate, href + '#chapter-downloads');
+                  }}
+                >
+                  <NavigationIcon name="/downloads" />{t('选择章节下载')}
+                </a>
+              ) : null}
+              {work.sourceUrl ? (
+                <a className="chip" href={work.sourceUrl} target="_blank" rel="noopener noreferrer">
+                  <NavigationIcon name="/sites" />{t('打开原站')}
+                </a>
+              ) : null}
+              {onRemove ? (
+                <button
+                  type="button"
+                  className="chip danger-action"
+                  onClick={() => {
+                    setSheetOpen(false);
+                    onRemove();
+                  }}
+                >
+                  {t('移除')}
+                </button>
+              ) : null}
+            </div>
+            {!work.capabilities.metadataOnly && (!compact || collection?.favorite) ? (
+              <div className="collection-editor">
+                <button type="button" className="chip" onClick={() => {
                   setSheetOpen(false);
-                  onRemove();
-                }}
-              >
-                {t('移除')}
-              </button>
+                  setCategoryOpenRequest((value) => value + 1);
+                }}>{t('编辑收藏分类')}</button>
+              </div>
             ) : null}
+            <HistoryCardActions work={work} onChanged={closeMenu} />
           </div>
-          {!work.capabilities.metadataOnly && (!compact || collection?.favorite) ? (
-            <CategoryEditor source={work.source} workId={work.workId} title={work.title} />
-          ) : null}
-          <HistoryCardActions work={work} />
         </AdaptiveSheet>
+      ) : null}
+      {!work.capabilities.metadataOnly ? (
+        <FavoriteButton
+          key={identity}
+          work={work}
+          className="secondary-link"
+          navigate={navigate}
+          onChanged={closeMenu}
+          portalTarget={favoriteSlot}
+          onBeforeOpenModal={() => setSheetOpen(false)}
+        />
+      ) : null}
+      {categoryOpenRequest > 0 ? (
+        <CategoryEditor
+          source={work.source}
+          workId={work.workId}
+          title={work.title}
+          openRequest={categoryOpenRequest}
+          onFinish={() => {
+            setCategoryOpenRequest(0);
+            requestAnimationFrame(() => menuButton.current?.focus({ preventScroll: true }));
+          }}
+        />
       ) : null}
     </article>
   );
@@ -327,11 +355,12 @@ export function WorkGrid({
   navigate: (to: string) => void;
   manageCollections?: boolean;
   cacheScope?: 'cards' | 'transient';
-  selection?: { keys: string[]; toggle: (key: string) => void };
+  selection?: { keys: string[]; toggle: (key: string) => void; disabled?: boolean; showBlocked?: boolean; setShowBlocked?: (show: boolean) => void };
   editorial?: boolean;
 }) {
   const settings = useContext(PreferenceSettingsContext);
-  const [showBlocked, setShowBlocked] = useState(false);
+  const [reveal, setReveal] = useState(false);
+  const showBlocked = selection?.showBlocked ?? reveal;
   const visible = useMemo(() => (showBlocked ? items : items.filter((work) => !work.blocked)), [items, showBlocked]);
   const selectedSet = useMemo(() => (selection ? new Set(selection.keys) : undefined), [selection?.keys]);
   const hasBlocked = useMemo(() => items.some((work) => work.blocked), [items]);
@@ -341,7 +370,7 @@ export function WorkGrid({
   return (
     <>
       {hasBlocked ? (
-        <button className="chip" aria-pressed={showBlocked} onClick={() => setShowBlocked((value) => !value)}>
+        <button className="chip" aria-pressed={showBlocked} onClick={() => (selection?.setShowBlocked ?? setReveal)(!showBlocked)}>
           {showBlocked ? t('应用屏蔽规则') : t('临时显示原始结果')}
         </button>
       ) : null}
@@ -378,6 +407,7 @@ export function WorkGrid({
                 selection
                   ? {
                       selected: selectedSet!.has(key),
+                      disabled: selection.disabled,
                       toggle: () => selection.toggle(key),
                     }
                   : undefined
