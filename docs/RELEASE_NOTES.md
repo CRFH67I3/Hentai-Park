@@ -2,56 +2,64 @@
 
 ### 新功能
 
-- Web 启动时可自动更新随镜像提供的内置插件。需要新增权限的更新会留待审阅，手动回滚的版本和自行安装的插件会保留。
-- Apple 端的酒馆会话会自动保存输入中的草稿。无痕模式和临时会话不保存草稿。
+- 各端可查看站点诊断结果，按首页、搜索、详情、封面、正文、章节和媒体能力定位失败环节。
+- 站点支持声明多个受控网络端点，用户可调整优先顺序并保留原有站点配置。
+- 设置、书库、详情、阅读器和播放控制在手机、平板、桌面与 Web 窗口中按可用空间自适应布局。
+- 软件更新、插件更新、站点验证和受限插件状态在各端提供更清晰的入口与反馈。
 
 ### 改进
 
-- 收藏操作更清楚地区分本地书架和原站账号。向原站提交收藏、点赞或评分前，可核对站点、作品和当前账号。
-- Android 改进了窄屏和大字体下的导航、书架与下载页面。Apple 端优化了分栏浏览、图片预览和视频播放控制。
-- Windows 和 Linux 改进了音视频定位、续播和系统媒体控制。长时间播放、暂停和切换曲目时会保存进度。
-- Web 搜索栏在窄屏上更方便操作。列表会等封面接近屏幕时再申请加载，封面授权过期后可重新获取。
+- Android、Apple、Linux、Web 和 Windows 统一优化导航、设置搜索、作品卡片、详情操作、阅读器和媒体播放布局。
+- 章节、短视频和直播播放支持更稳定的选集、连播、全屏和进度定位，窄窗口会按实际可见控件重新排列。
+- 站点管理支持批量检测、分批加载、端点选择、验证重试和更安全的权限提示，保留已安装站点的会话与偏好。
+- 更新备份、下载、离线阅读、屏蔽规则、翻译和无障碍反馈，补齐八种语言的新增文案。
 
 ### 修复
 
-- 跨站迁移进度时，只匹配两站都能唯一确定的完整章节标题，避免混淆同章的上、下篇。目录不完整或有进度无法匹配时会保留原收藏。
-- 修复了反复导入备份可能导致较新进度回退、第一页阅读状态丢失或部分章节进度遗漏的问题。
-- 修复了下载过程中追加的章节可能被跳过、暂停的任务被误报为存储错误，以及 Web 重新下载章节后无法再次删除的问题。
-- 修复了 Web 部分视频拖动进度后播放异常的问题，粘贴站点 Cookie 时也能识别末尾或连续出现的分号。
-- 修复了 Android 7 阅读器的兼容性问题，以及音声进度保存失败后可能无法重试的问题。
+- 修复网络端点切换、重定向、证书错误和取消操作可能触发错误重试的问题。
+- 修复插件版本不兼容时仍被执行、更新或误判撤回的问题。
+- 修复窄窗口、横屏、双页阅读、设置搜索和输入法组合状态下的布局跳动与重复操作。
+- 修复站点检测、阅读进度、下载恢复、媒体线路和详情操作在失败或返回后状态不一致的问题。
 
 ### 插件更新
 
-- 绅士漫画 0.0.12 修复了部分章节图片无法加载的问题。每日大赛 0.0.20 改进了线路切换和页面重试。
-- E-Hentai 0.0.29 和 Gelbooru 0.0.14 更准确地提示临时访问限制和请求过于频繁的情况。
-- Hanime1 0.0.17 修正了月份筛选，JavDB 0.0.7 修复了评分与投票人数混在一起的问题。
-- Gamcore 0.0.6 在搜索受限时可改用标题查找。TubeSafari 0.0.13 改进了站点要求重新加载时的处理。
+- 更新 85 个官方插件，补充端点、诊断、访问限制和站点能力声明，并同步提升脚本与索引版本。
+- Pixiv、MissAV、E-Hentai、哔咔漫画、X、Reddit、myfans.jp 及其他站点改进搜索、详情、媒体、作者或登录后的内容访问。
+
+### 注意事项
+
+- 首次启动新版后，部分站点会显示诊断或验证入口。请按原站权限完成操作，取消验证不会自动重放请求。
+- Web 实例升级前请保留现有 Compose 文件与环境变量，确认新版网络和账号设置后再切换部署模板。
 
 ## English
 
 ### New
 
-- Web can now update bundled plugins at startup. Updates that need new permissions wait for review. Manually rolled-back versions and independently installed plugins stay in place.
-- Tavern chats on Apple devices save drafts as you type. Incognito and temporary sessions keep drafts out of storage.
+- View site diagnostics on every client and identify failures in feeds, search, details, covers, chapters, text, or media.
+- Sites can declare multiple controlled network endpoints. Choose their priority while keeping existing site settings.
+- Settings, libraries, details, readers and playback controls adapt to the available space on phones, tablets, desktop windows and Web.
+- Software updates, plugin updates, site verification and restricted-plugin states now have clearer entry points and feedback.
 
 ### Improvements
 
-- Favorite actions distinguish your local library from your account on the site. Check the site, work and current account before submitting a favorite, like or rating.
-- Android navigation, library and download screens work better on narrow displays and with large text. Apple devices get improved split views, image previews and video controls.
-- Windows and Linux improve seeking, resume playback and system media controls. Progress is saved during long sessions, on pause and when switching tracks.
-- Web search is easier to use on narrow screens. Lists wait until covers approach the screen to request access and can renew expired access.
+- Navigation, Settings search, work cards, detail actions, readers and media layouts are more consistent across Android, Apple, Linux, Web and Windows.
+- Episode lists, autoplay, fullscreen and progress positioning are more reliable for chapters, short videos and live streams. Narrow windows rearrange controls using their measured width.
+- Site management supports batch checks, incremental loading, endpoint selection, verification retry and clearer permission prompts while preserving installed sessions and preferences.
+- Backup, downloads, offline reading, block rules, translations and accessibility feedback are updated, with new text synchronized across eight languages.
 
 ### Fixes
 
-- Moving progress between sites now requires a unique full chapter title on both sites, keeping chapters with the same number but different parts separate. The original favorite stays in place if the chapter list is incomplete or any progress cannot be matched.
-- Fixed cases where importing a backup repeatedly could overwrite newer progress, lose reading status on the first page or skip progress for some chapters.
-- Fixed downloads skipping chapters added mid-download and reporting paused tasks as storage errors. On Web, chapters can be deleted again after downloading them a second time.
-- Fixed playback after seeking in some Web videos. Web also accepts pasted site cookies with trailing or consecutive semicolons.
-- Fixed a reader compatibility issue on Android 7 and a problem that could prevent the Android audio player from retrying a failed progress save.
+- Fixed incorrect retries after endpoint changes, redirects, certificate errors or cancellation.
+- Fixed incompatible plugins being executed, updated or incorrectly reported as withdrawn.
+- Fixed layout jumps and duplicate actions in narrow windows, landscape mode, two-page reading, Settings search and text composition.
+- Fixed inconsistent state after site checks, reading progress changes, download recovery, media route failures and returning from detail actions.
 
 ### Plugin updates
 
-- WNACG 0.0.12 fixes missing images in some chapters. MRDS 0.0.20 improves server switching and page retries.
-- E-Hentai 0.0.29 and Gelbooru 0.0.14 give clearer messages for temporary access restrictions and rate limits.
-- Hanime1 0.0.17 corrects the month filter. JavDB 0.0.7 separates ratings from vote counts.
-- Gamcore 0.0.6 can search by title when site search is restricted. TubeSafari 0.0.13 improves handling of pages that require a reload.
+- Updated 85 official plugins with endpoint, diagnostics, access restrictions and capability declarations, and synchronized script and index versions.
+- Pixiv, MissAV, E-Hentai, Pica, X, Reddit, myfans.jp and other sites improve search, details, media, creator pages or signed-in content access.
+
+### Notes
+
+- Some sites show a diagnostics or verification entry after the first launch. Complete the action on the original site when required. Cancelling verification does not replay the request.
+- Keep the existing Compose file and environment variables before upgrading a Web instance. Check the new network and account settings before switching templates.
